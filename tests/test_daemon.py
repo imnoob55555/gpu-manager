@@ -1110,6 +1110,27 @@ def test_purge_does_not_delete_interrupted(cfg, workdir):
     assert d.queue.get("t1") is not None, "挂起任务必须保留，等用户续跑"
 
 
+def test_recover_after_restart_holds_paused_task_instead_of_failing(cfg, workdir):
+    """暂停中 daemon 重启：任务已退出但不是故障，必须走策略（默认 hold→interrupted）。"""
+    d = Daemon(cfg)
+    task = d.queue.add(make_spec("t1", cwd=str(workdir)))
+    d.queue.mark_running(
+        task, gpu_ids=[0], pid=999999, pgid=999999, proc_start_time=None, log_file=""
+    )
+    task.pause_requested = True
+    d._persist(time.time())  # 落盘，模拟「重启后读到暂停意图」
+
+    other = Daemon(cfg)
+    other.state = other.store.read()
+    other.queue.load(other.state)
+    other._recover_after_restart()
+
+    restored = other.queue.get("t1")
+    assert restored is not None
+    assert restored.status == "interrupted", "不能因为重启把暂停中的任务判成 failed"
+    assert restored.pause_requested is False
+
+
 def test_pause_state_persists_and_restores(cfg):
     d = Daemon(cfg)
     d._pause(time.time(), by="飞书 ou_me")

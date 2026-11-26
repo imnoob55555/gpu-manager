@@ -354,6 +354,15 @@ class Daemon:
                 "任务 %s (pid=%s) 已不在运行，退出码=%s（daemon 重启期间结束）",
                 task.name, task.pid, exit_code if exit_code is not None else "未知",
             )
+            if task.pause_requested:
+                # 暂停意图在重启前就写进了 state：这次退出是暂停造成的，
+                # 必须按策略走「挂起/重排」，绝不能按退出码判成 failed。
+                self.logger.warning(
+                    "任务 %s 是暂停导致的停止（重启前已登记），按 pause_policy 处理",
+                    task.name,
+                )
+                self._requeue_paused_task(task, exit_code=exit_code, now=time.time())
+                continue
             if exit_code is None:
                 self._finish_task(
                     task, status=FAILED, exit_code=None,
