@@ -992,6 +992,8 @@ def test_idle_notifications_can_be_disabled(cfg):
 
 
 def test_reap_requeues_paused_task_instead_of_failing(cfg, workdir):
+    """显式 requeue 策略（任务级或全局）才自动重排；默认是 hold。"""
+    cfg.scheduler.pause_policy = "requeue"
     d = Daemon(cfg)
     task = make_running_task(d, cfg, workdir, log_age=0, uptime=10)
     task.progress = {"epoch|10": [{"done": 3}]}
@@ -1006,6 +1008,106 @@ def test_reap_requeues_paused_task_instead_of_failing(cfg, workdir):
     assert task.progress == {} and task.pause_requested is False
     events = StateStore.read_events(cfg.event_log, 20)
     assert any(e.get("event") == "task_requeued_by_pause" for e in events)
+
+
+def test_reap_holds_paused_task_by_default(cfg, workdir):
+    """默认 hold：暂停停掉的任务转 interrupted，不自动重跑（任何脚本都不会被坑）。"""
+    assert cfg.scheduler.pause_policy == "hold"
+    d = Daemon(cfg)
+    task = make_running_task(d, cfg, workdir, log_age=0, uptime=10)
+    task.progress = {"epoch|10": [{"done": 3}]}
+    started = task.started_at
+    task.pause_requested = True
+    task.stop_requested = True
+    task.stop_reason = "pause"
+    task.pid = None
+
+    d._reap_tasks(time.time())
+
+    assert task.status == "interrupted"
+    assert task.interrupted_at is not None
+    assert task.started_at == started and task.progress, "挂起要保留「上次跑到哪」的信息"
+    assert task.pause_requested is False and task.pid is None
+    assert d.queue.pending_tasks() == [], "挂起任务不该被调度器捡起来"
+    events = StateStore.read_events(cfg.event_log, 20)
+    assert any(e.get("event") == "task_interrupted_by_pause" for e in events)
+
+
+def test_pause_holds_previously_started_pending_tasks_only(cfg, workdir):
+    """hold 策略下：曾跑过的 pending 也一并挂起；从没跑过的保持 pending。"""
+    d = Daemon(cfg)
+    ran = d.queue.add(make_spec("ran", cwd=str(workdir)))
+    ran.started_at = time.time() - 60
+    fresh = d.queue.add(make_spec("fresh", cwd=str(workdir)))
+
+    d._pause(time.time(), by="CLI")
+
+    assert ran.status == "interrupted" and fresh.status == "pending"
+
+
+def test_resume_task_returns_interrupted_to_pending(cfg, workdir):
+    d = Daemon(cfg)
+    task = d.queue.add(make_spec("t1", cwd=str(workdir)))
+    d.queue.mark_interrupted(task, note="暂停")
+
+    response = d.handle_command("resume_task", {"name": "t1"})
+
+    assert response.get("ok") is True
+    assert task.status == "pending" and task.interrupted_at is None
+    events = StateStore.read_events(cfg.event_log, 20)
+    assert any(e.get("event") == "tasks_resumed_after_interrupt" for e in events)
+
+
+def test_resume_task_all(cfg, workdir):
+    d = Daemon(cfg)
+    a = d.queue.add(make_spec("a", cwd=str(workdir)))
+    b = d.queue.add(make_spec("b", cwd=str(workdir)))
+    d.queue.mark_interrupted(a)
+    d.queue.mark_interrupted(b)
+
+    response = d.handle_command("resume_task", {"name": "*"})
+
+    assert response.get("ok") is True
+    assert a.status == "pending" and b.status == "pending"
+
+
+def test_hold_command_marks_interrupted_and_rejects_running(cfg, workdir):
+    d = Daemon(cfg)
+    pending = d.queue.add(make_spec("p1", cwd=str(workdir)))
+    running = make_running_task(d, cfg, workdir, name="r1")
+
+    ok_response = d.handle_command("hold", {"names": ["p1"]})
+    assert ok_response.get("ok") is True and pending.status == "interrupted"
+
+    bad = d.handle_command("hold", {"names": ["r1"]})
+    assert bad.get("ok") is False and running.status == "running"
+
+
+def test_interrupted_survives_restart(cfg, workdir):
+    d = Daemon(cfg)
+    task = d.queue.add(make_spec("t1", cwd=str(workdir)))
+    d.queue.mark_interrupted(task)
+    d._persist(time.time())
+
+    other = Daemon(cfg)
+    other.state = other.store.read()
+    other.queue.load(other.state)
+
+    restored = other.queue.get("t1")
+    assert restored is not None and restored.status == "interrupted"
+
+
+def test_purge_does_not_delete_interrupted(cfg, workdir):
+    """挂起任务不是「已结束」：72h 清理策略不能把它删掉。"""
+    cfg.queue.finished_retention_hours = 1
+    d = Daemon(cfg)
+    task = d.queue.add(make_spec("t1", cwd=str(workdir)))
+    d.queue.mark_interrupted(task)
+    task.interrupted_at = time.time() - 10 * 3600
+
+    d._maybe_purge_finished(time.time() + 10 * 3600)
+
+    assert d.queue.get("t1") is not None, "挂起任务必须保留，等用户续跑"
 
 
 def test_pause_state_persists_and_restores(cfg):

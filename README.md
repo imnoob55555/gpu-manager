@@ -177,16 +177,30 @@ gpu:
 暂停的语义是**「腾卡」而不是「冻结」**：
 
 1. 停止所有运行中任务（走与取消同一条经过身份校验的 SIGTERM → grace → SIGKILL 路径）
-2. 进程退出后把它们**重新排队**为 `pending`：不判失败、不消耗重试次数、保留原提交顺序
+2. 进程退出后按 `scheduler.pause_policy` 处理（**默认 `hold`**）：
+   - `hold`（默认，安全）：任务转 `interrupted`（**挂起**），**不会被自动重跑**。
+     重跑语义由脚本决定，盲目重跑可能撞上「输出目录已存在」「没有可续 checkpoint」这类硬失败；
+     确认 checkpoint 后用 `gpu-manager resume-task <名字>`（或 `--all`）续跑
+   - `requeue`：像以前一样自动重排为 `pending`（不判失败、不消耗重试次数、保留提交顺序），
+     配置了 `resume_command` 的会执行续训命令
+   - 任务级可用 `pause_policy: hold|requeue` 覆盖全局
 3. 不再启动任何 pending 任务（`status` 的等待原因会显示「调度已暂停」）
-
-代价是**当前 epoch 的进度会丢**（重跑从第 0 轮开始）；换来的是 GPU 立刻真正空出来。
+4. `hold` 策略下，那些**此前已经跑过**的 pending 任务也会一并挂起（从没跑过的不受影响）
 暂停期间：**静音空闲提醒**（否则空卡会反复响）、**不发「队列仍在等待」提醒**、
 **看门狗不报停滞**（只有进程异常照常告警）、
 状态持久化在 `state.json`（daemon 重启后仍是暂停，不会一重启就开跑）。
 
+挂起任务不会自动恢复：`gpu-manager list --status interrupted` 查看，
+`gpu-manager resume-task <名字>` / `resume-task --all` 放回 pending（保留原提交顺序，不插队）；
+被暂停打断的任务也会记 `task_interrupted_by_pause` 事件，`队列` / `状态` 里都会提示。
+
 恢复（「恢复」/ `gpu-manager resume`）后 pending 任务按原有优先级重新排队；
 暂停/恢复都会发通知（`notify.on_pause` 可关）。
+
+提交时可用 `gpu-manager add --name exp1 --cmd 'bash train.sh' --resume-cmd 'bash resume.sh'`，
+或在 `tasks.yaml` 的任务中写 `resume_command: bash resume.sh`。暂停后的自动重试继续使用续训命令，
+手动执行 `gpu-manager requeue exp1` 则重新执行首次启动命令。`gpu-manager show exp1` 可查看配置，
+每次的任务日志会记录实际执行的命令。
 
 ### 通知去重与降级
 

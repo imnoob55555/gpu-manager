@@ -42,6 +42,7 @@ from .state_store import StateStore
 from .task_queue import (
     CANCELLED,
     COMPLETED,
+    INTERRUPTED,
     FAILED,
     PENDING,
     RUNNING,
@@ -67,6 +68,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STATUS_ICON = {
     PENDING: "◻",
     RUNNING: "▶",
+    INTERRUPTED: "⏸",
     COMPLETED: "✔",
     FAILED: "✘",
     CANCELLED: "⊘",
@@ -196,7 +198,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # ---- list / show ----
     p = sub.add_parser("list", help="列出任务")
-    p.add_argument("--status", choices=[PENDING, RUNNING, COMPLETED, FAILED, CANCELLED], help="按状态过滤")
+    p.add_argument("--status", choices=[PENDING, RUNNING, INTERRUPTED, COMPLETED, FAILED, CANCELLED], help="按状态过滤")
     p.add_argument("--all", action="store_true", help="包含终态任务（默认全含）")
     p.add_argument("--pending", action="store_true", help="只看待执行")
 
@@ -207,6 +209,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("add", help="提交新任务")
     p.add_argument("--name", required=True, help="任务名（唯一；字母数字._-）")
     p.add_argument("--cmd", required=True, help="训练命令（会通过 bash 执行）")
+    p.add_argument("--resume-cmd", default="", help="任务因暂停停止后，下次调度执行的续训命令")
     p.add_argument("--cwd", default=None, help="工作目录（默认当前目录）")
     p.add_argument("--env", default=None, help="conda 环境名（或环境目录路径）")
     p.add_argument("--gpu-num", type=int, default=None, help="需要的 GPU 数（默认取 task_defaults.gpu_num）")
@@ -227,6 +230,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("name")
     p = sub.add_parser("requeue", help="把终态任务重新置为 pending")
     p.add_argument("name")
+    p = sub.add_parser(
+        "resume-task",
+        help="续跑挂起（interrupted）的任务：暂停时被停掉的任务不会自动重跑，确认 checkpoint 后再启动",
+    )
+    p.add_argument("name", nargs="?", default=None, help="任务名（与 --all 二选一）")
+    p.add_argument("--all", action="store_true", help="恢复所有挂起任务")
+    p = sub.add_parser("hold", help="挂起任务（不会自动启动；确认后用 resume-task 续跑）")
+    p.add_argument("names", nargs="+", help="任务名（可多个）")
 
     # ---- logs ----
     p = sub.add_parser("logs", help="查看 daemon 或任务日志")
@@ -915,6 +926,8 @@ class Cli:
         ]
         self.out(render_table(["字段", "值"], rows))
         self.out("")
+        if task.resume_command:
+            self.out(f"暂停后续训命令: {task.resume_command}")
         self.out("实际执行的命令:")
         self.out(self.style(self.runner.describe_command(task), "dim"))
         return 0
@@ -933,6 +946,7 @@ class Cli:
             "name": args.name,
             "cwd": args.cwd or os.getcwd(),
             "command": args.cmd,
+            "resume_command": args.resume_cmd,
             "env": args.env if args.env is not None else defaults.env,
             "gpu_num": args.gpu_num if args.gpu_num is not None else defaults.gpu_num,
             "priority": args.priority if args.priority is not None else defaults.priority,
@@ -976,6 +990,8 @@ class Cli:
                 self.out("校验通过（--dry-run 未入队）:")
                 self.out(f"  任务: {preview.name}")
                 self.out(f"  命令: {preview.command}")
+                if preview.resume_command:
+                    self.out(f"  暂停后续训命令: {preview.resume_command}")
                 self.out(f"  目录: {preview.cwd}")
                 self.out(f"  环境: {preview.env or '(未指定)'}")
                 self.out(f"  GPU : {preview.gpu_num} 卡, 优先级 {preview.priority}")
@@ -1040,6 +1056,56 @@ class Cli:
 
     def cmd_requeue(self, args: argparse.Namespace) -> int:
         return self._simple_task_op("requeue", args, f"✔ 已重新入队 {args.name}")
+
+    def cmd_resume_task(self, args: argparse.Namespace) -> int:
+        """续跑挂起任务：只放回 pending，真正启动仍由调度器按资源决定。"""
+        name = "*" if args.all else (args.name or "")
+        if not name:
+            self.err("需要任务名，或用 --all 恢复全部挂起任务")
+            return 1
+        response = self.daemon_request("resume_task", {"name": name})
+        if response is None:
+            queue = self.offline_queue()
+            try:
+                tasks = (
+                    queue.resume_interrupted_all()
+                    if name == "*"
+                    else [queue.resume_interrupted(name)]
+                )
+            except TaskError as exc:
+                self.err(str(exc))
+                return 1
+            self.persist_offline("tasks_resumed_after_interrupt")
+            self.out(f"✔ 已恢复 {len(tasks)} 个挂起任务" if tasks else "没有挂起任务")
+            return 0
+        if not response.get("ok"):
+            self.err(f"操作失败: {response.get('error')}")
+            return 1
+        data = response.get("data") or {}
+        self.out(f"✔ {data.get('message', '已恢复')}")
+        for task in data.get("tasks") or []:
+            self.out(f"  - {task.get('name')}")
+        return 0
+
+    def cmd_hold(self, args: argparse.Namespace) -> int:
+        """挂起任务：不自动启动，等 `resume-task` 明确续跑。"""
+        response = self.daemon_request("hold", {"names": list(args.names)})
+        if response is None:
+            queue = self.offline_queue()
+            try:
+                held = [queue.hold(name) for name in args.names]
+            except TaskError as exc:
+                self.err(str(exc))
+                return 1
+            self.persist_offline("tasks_held")
+            self.out(f"✔ 已挂起 {len(held)} 个任务（不会自动启动）")
+            return 0
+        if not response.get("ok"):
+            self.err(f"操作失败: {response.get('error')}")
+            return 1
+        data = response.get("data") or {}
+        self.out(f"✔ {data.get('message', '已挂起')}")
+        return 0
 
     def _simple_task_op(self, op: str, args: argparse.Namespace, message: str) -> int:
         response = self.daemon_request(op, {"name": args.name})
@@ -1684,6 +1750,8 @@ def main(argv: list[str] | None = None) -> int:
         "cancel": cli.cmd_cancel,
         "remove": cli.cmd_remove,
         "requeue": cli.cmd_requeue,
+        "resume-task": cli.cmd_resume_task,
+        "hold": cli.cmd_hold,
         "logs": cli.cmd_logs,
         "events": cli.cmd_events,
         "config": cli.cmd_config,

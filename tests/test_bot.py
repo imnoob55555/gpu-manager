@@ -766,6 +766,20 @@ def test_status_shows_idle_notify_state():
     assert "静音" not in loud and "开启" in loud
 
 
+def test_tasks_reply_shows_interrupted_tasks():
+    ctx = make_context(
+        tasks=[TaskView(name="paused1", status="interrupted", gpu_ids=[], priority=5)]
+    )
+    text = CommandRouter().handle("队列", ctx)
+    assert "paused1" in text and "interrupted" in text and "⏸" in text
+
+
+def test_status_shows_interrupted_count_and_hint():
+    ctx = make_context(counts={"pending": 0, "running": 0, "interrupted": 2, "total": 2})
+    text = CommandRouter().handle("状态", ctx)
+    assert "挂起 2" in text and "resume-task" in text
+
+
 def test_help_mentions_notify_toggle():
     text = CommandRouter().handle("帮助", make_context())
     assert "提醒" in text and "静音" in text

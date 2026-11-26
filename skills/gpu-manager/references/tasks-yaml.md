@@ -18,6 +18,7 @@
 | `name` | ✅ | 唯一任务名；字母/数字开头，只含字母数字 `._-`（≤64） |
 | `cwd` | ✅ | 训练脚本的工作目录。**写绝对路径**（见下方坑） |
 | `command` | ✅ | 实际命令，通过 bash 执行 |
+| `resume_command` | | 暂停后重新调度时执行的命令；CLI 对应 `add --resume-cmd` |
 | `env` | | conda 环境名，或环境目录绝对路径（如 `/opt/envs/myenv`） |
 | `gpu_num` | | 需要几张卡（默认取 `config.yaml` 的 `task_defaults.gpu_num`） |
 | `priority` | | 越大越先调度；同级按提交顺序 FIFO（默认 0） |

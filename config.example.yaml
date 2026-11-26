@@ -241,3 +241,5 @@ task_defaults:
   max_retries: 0                    # 失败自动重试次数（超时不重试）
   retry_delay_seconds: 60
   timeout_seconds: 0                # 0 = 不限制运行时长
+  # 暂停/中断后怎么处理：hold=挂起等确认（默认，最安全）；requeue=自动重排
+  pause_policy: hold

@@ -333,6 +333,12 @@ class CommandRouter:
         ]
         if ctx.paused:
             lines.append("⏸️ 调度已暂停（发「恢复」继续；pending 任务不会启动）")
+        interrupted = int(ctx.counts.get("interrupted", 0) or 0)
+        if interrupted:
+            lines.append(
+                f"⏸ 挂起 {interrupted} 个（不会自动重跑）："
+                "`gpu-manager resume-task <名字>` 或 `--all` 续跑"
+            )
         lines.append(
             "🔔 空闲提醒: 开启"
             if ctx.idle_notify_enabled
@@ -386,7 +392,12 @@ class CommandRouter:
             (t for t in ctx.tasks if t.status == "pending"),
             key=lambda t: (-t.priority, t.name),
         )
-        unfinished = running + pending
+        # 挂起（interrupted）：暂停时被停掉、不会自动重跑，放在未完成区让人一眼看到
+        interrupted = sorted(
+            (t for t in ctx.tasks if t.status == "interrupted"),
+            key=lambda t: (-t.priority, t.name),
+        )
+        unfinished = running + interrupted + pending
 
         # window <= 0 表示「永久保留」，此时不做时间过滤（否则会把所有已结束任务当过期）
         if window <= 0:
@@ -412,7 +423,8 @@ class CommandRouter:
         rows: list[str] = []
         for task in shown:
             icon = {
-                "running": "▶", "pending": "◻", "completed": "✔", "failed": "✘", "cancelled": "⊘",
+                "running": "▶", "pending": "◻", "interrupted": "⏸",
+                "completed": "✔", "failed": "✘", "cancelled": "⊘",
             }.get(task.status, "?")
             head = f"{icon} {task.name} [{task.status}]"
             detail: list[str] = []

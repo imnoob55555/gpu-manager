@@ -65,6 +65,9 @@ from .task_queue import (
     CANCELLED,
     COMPLETED,
     FAILED,
+    INTERRUPTED,
+    PAUSE_HOLD,
+    PAUSE_REQUEUE,
     PENDING,
     RUNNING,
     ImportResult,
@@ -556,28 +559,57 @@ class Daemon:
         self.paused_at = now
         self.paused_by = by
         self._paused_idle_logged = False
+        # 策略 hold：连"还没开始跑"的 pending 里那些**曾经跑过**的也一并挂起。
+        # 只针对 started_at 非空的任务 —— 从未跑过的任务重跑是安全的，不该被拦住。
+        held_pending: list[str] = []
+        if (self.cfg.scheduler.pause_policy or "").strip().lower() == PAUSE_HOLD:
+            for task in self.queue.pending_tasks():
+                if task.started_at is None:
+                    continue
+                if task.resolved_pause_policy(self.cfg.scheduler.pause_policy) != PAUSE_HOLD:
+                    continue
+                self.queue.mark_interrupted(
+                    task,
+                    note="调度暂停（任务此前已跑过，未自动重跑）；确认后 `resume-task` 续跑",
+                )
+                held_pending.append(task.name)
         self.logger.warning(
-            "已暂停调度（来自 %s）：%d 个运行中任务将被优雅停止并重新排队；pending 不再启动",
-            by or "CLI", len(marked),
+            "已暂停调度（来自 %s）：%d 个运行中任务将停止（策略 %s）；%d 个曾跑过的排队任务一并挂起",
+            by or "CLI",
+            len(marked),
+            self.cfg.scheduler.pause_policy,
+            len(held_pending),
         )
         self.store.append_event(
             {"event": "scheduler_paused", "by": by, "stopped": marked}, self.cfg.event_log
         )
         if self.cfg.notify.on_pause:
+            policy = (self.cfg.scheduler.pause_policy or "").strip().lower()
             lines = [
                 f"**服务器**: {self.cfg.server.resolved_name()}",
                 f"**来源**: {by or 'CLI'}",
-                f"**停止并重新排队**: {len(marked)} 个运行中任务",
+                f"**中断策略**: {'挂起（不自动重跑）' if policy != PAUSE_REQUEUE else '自动重排'}",
+                f"**停止的运行中任务**: {len(marked)} 个",
             ]
             if marked:
                 shown = ", ".join(marked[:6]) + ("…" if len(marked) > 6 else "")
                 lines.append(f"  - {shown}")
+            if held_pending:
+                shown_held = ", ".join(held_pending[:6]) + ("…" if len(held_pending) > 6 else "")
+                lines.append(f"**一并挂起的排队任务**: {len(held_pending)} 个（{shown_held}）")
             counts = self.queue.counts()
             lines += [
-                f"**队列**: pending={counts.get(PENDING, 0)}",
-                "",
-                "任务已重新排队（不判失败）；发「恢复」或 `gpu-manager resume` 继续调度。",
+                f"**队列**: pending={counts.get(PENDING, 0)} interrupted={counts.get(INTERRUPTED, 0)}",
             ]
+            if policy == PAUSE_REQUEUE:
+                lines += ["", "任务会按原命令重新排队（不判失败）；发「恢复」或 `gpu-manager resume` 继续调度。"]
+            else:
+                lines += [
+                    "",
+                    "任务已**挂起**，不会被自动重跑。确认 `checkpoint` 后执行 "
+                    "`gpu-manager resume-task <任务名>` 续跑（`--all` 全部续跑）；",
+                    "用 `gpu-manager list --status interrupted` 查看挂起任务。",
+                ]
             self._notify("⏸️ 调度已暂停", "\n".join(lines), level="warning")
 
     def _resume(self, now: float, *, by: str = "") -> None:
@@ -602,7 +634,16 @@ class Daemon:
                     [
                         f"**服务器**: {self.cfg.server.resolved_name()}",
                         f"**来源**: {by or 'CLI'}",
-                        f"**队列**: pending={counts.get(PENDING, 0)} running={counts.get(RUNNING, 0)}",
+                        f"**队列**: pending={counts.get(PENDING, 0)} running={counts.get(RUNNING, 0)}"
+                        f" interrupted={counts.get(INTERRUPTED, 0)}",
+                        *(
+                            [
+                                "",
+                                "挂起任务不会自动跑：`gpu-manager resume-task <名字>` 或 `--all` 续跑",
+                            ]
+                            if counts.get(INTERRUPTED, 0)
+                            else []
+                        ),
                     ]
                 ),
                 level="success",
@@ -716,20 +757,40 @@ class Daemon:
             self._finish_task(task, status=status, exit_code=exit_code, error=error)
 
     def _requeue_paused_task(self, task: Task, *, exit_code: int | None, now: float) -> None:
-        """暂停导致的停止：把任务放回队列而不是判失败。"""
+        """暂停导致的停止：按策略**挂起**或**重新排队**，绝不判失败。
+
+        ``hold``（默认）：转 interrupted，不自动重跑 —— 重跑语义由脚本决定，
+        盲目重跑可能撞上「输出目录已存在」「没有可续 checkpoint」这类硬失败。
+        ``requeue``：按原命令（或 ``resume_command``）自动重排，适合能自愈的任务。
+        """
         self._stop_deadlines.pop(task.name, None)
         self._stop_sent.discard(task.name)
         self._stop_notified.discard(task.name)
         self.handles.pop(task.name, None)
-        self.queue.requeue_after_pause(task)
-        self.logger.info(
-            "任务 %s 因暂停已停止（退出码 %s）并重新排队",
-            task.name, exit_code if exit_code is not None else "未知",
-        )
-        self.store.append_event(
-            {"event": "task_requeued_by_pause", "task": task.name, "exit_code": exit_code},
-            self.cfg.event_log,
-        )
+        policy = task.resolved_pause_policy(self.cfg.scheduler.pause_policy)
+        if policy == PAUSE_REQUEUE:
+            self.queue.requeue_after_pause(task)
+            self.logger.info(
+                "任务 %s 因暂停已停止（退出码 %s）并重新排队",
+                task.name,
+                exit_code if exit_code is not None else "未知",
+            )
+            event = {"event": "task_requeued_by_pause", "task": task.name, "exit_code": exit_code}
+        else:
+            self.queue.mark_interrupted(
+                task,
+                note=(
+                    "调度暂停导致中断（未自动重跑）；确认 checkpoint 后执行 "
+                    f"`gpu-manager resume-task {task.name}` 续跑"
+                ),
+            )
+            self.logger.warning(
+                "任务 %s 因暂停已停止（退出码 %s）→ 已挂起，等 `resume-task` 续跑",
+                task.name,
+                exit_code if exit_code is not None else "未知",
+            )
+            event = {"event": "task_interrupted_by_pause", "task": task.name, "exit_code": exit_code}
+        self.store.append_event(event, self.cfg.event_log)
 
     def _finish_task(
         self,
@@ -1836,6 +1897,50 @@ class Daemon:
                     return fail(str(exc))
                 self._persist(now)
                 return ok({"task": task.to_dict()})
+            if command == "hold":
+                names = [str(n).strip() for n in (params.get("names") or []) if str(n).strip()]
+                if not names:
+                    return fail("hold 需要任务名")
+                try:
+                    held = [self.queue.hold(name) for name in names]
+                except TaskError as exc:
+                    return fail(str(exc))
+                self._persist(now)
+                self.store.append_event(
+                    {"event": "tasks_held", "tasks": [t.name for t in held]}, self.cfg.event_log
+                )
+                return ok(
+                    {
+                        "tasks": [t.to_dict() for t in held],
+                        "message": (
+                            f"已挂起 {len(held)} 个任务（不会自动启动）；"
+                            "确认 checkpoint 后 `gpu-manager resume-task <名字>` 续跑"
+                        ),
+                    }
+                )
+            if command == "resume_task":
+                name = str(params.get("name", "")).strip()
+                try:
+                    resumed = (
+                        self.queue.resume_interrupted_all()
+                        if name == "*"
+                        else [self.queue.resume_interrupted(name)]
+                    )
+                except TaskError as exc:
+                    return fail(str(exc))
+                self._persist(now)
+                self._wake.set()
+                self.store.append_event(
+                    {"event": "tasks_resumed_after_interrupt", "tasks": [t.name for t in resumed]},
+                    self.cfg.event_log,
+                )
+                extra = "；调度仍暂停，恢复调度后才会启动" if self.paused else ""
+                return ok(
+                    {
+                        "tasks": [t.to_dict() for t in resumed],
+                        "message": f"已恢复 {len(resumed)} 个挂起任务{extra}",
+                    }
+                )
             if command == "reload":
                 # 同步重载即可；**不要**再置 _reload_requested，否则下一个 tick 会再重载一次
                 # （曾因此重复启动长连接，而旧连接无法可靠关闭 → 一直按旧白名单拒消息）。

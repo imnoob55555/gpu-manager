@@ -17,6 +17,8 @@
 #   name                  必填，唯一。字母/数字开头，只含字母数字 . _ -（最长 64）
 #   cwd                   必填，绝对路径，纯训练脚本的工作目录
 #   command               必填，实际命令（YAML 的 > 折叠成一行；多行脚本用 | ）
+#   resume_command        可选，因暂停而停止的任务被重新调度时执行的命令
+#   pause_policy          可选，hold=暂停后挂起等你确认（默认）/ requeue=暂停后自动重排重跑
 #   env                   conda 环境名；也可写环境目录绝对路径（如 /opt/envs/myenv）
 #   gpu_num               需要几张 GPU（默认取 config.yaml 的 task_defaults.gpu_num）
 #   priority              优先级，越大越先调度；同优先级按提交顺序 FIFO

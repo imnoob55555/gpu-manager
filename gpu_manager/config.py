@@ -176,6 +176,9 @@ class SchedulerConfig:
     waiting_notify_interval_seconds: int = 3600
     #: 队列长时间无法满足时的提醒，避免用户以为程序挂了
     queue_notify: bool = True
+    #: 暂停/中断后怎么处理：hold=挂起等你确认（默认，任何脚本都不会被自动重跑）；
+    #: requeue=按原命令自动重排（适合能自愈续训的脚本）；可在任务里单独覆盖
+    pause_policy: str = "hold"
 
     def validate(self) -> None:
         if self.strategy not in ("priority_first_fit",):
@@ -184,6 +187,10 @@ class SchedulerConfig:
             )
         if self.max_concurrent_tasks < 0:
             raise ConfigError("scheduler.max_concurrent_tasks 必须 >= 0（0 表示不限制）")
+        if self.pause_policy not in ("hold", "requeue"):
+            raise ConfigError(
+                f"scheduler.pause_policy 只能是 hold 或 requeue，实际是 {self.pause_policy!r}"
+            )
 
 
 @dataclass
@@ -672,6 +679,7 @@ def _build(raw: dict[str, Any], base_dir: Path, source: Path | None) -> Config:
     sch.grace_before_reuse_seconds = _get_int(sec, "grace_before_reuse_seconds", sch.grace_before_reuse_seconds, "scheduler", minimum=0)
     sch.allow_cpu_tasks = _get_bool(sec, "allow_cpu_tasks", sch.allow_cpu_tasks, "scheduler")
     sch.waiting_notify_interval_seconds = _get_int(sec, "waiting_notify_interval_seconds", sch.waiting_notify_interval_seconds, "scheduler", minimum=0)
+    sch.pause_policy = _get_str(sec, "pause_policy", sch.pause_policy, "scheduler").strip().lower()
     sch.queue_notify = _get_bool(sec, "queue_notify", sch.queue_notify, "scheduler")
     sch.validate()
     cfg.scheduler = sch

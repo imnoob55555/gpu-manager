@@ -56,6 +56,7 @@ DOCUMENTED_INVOCATIONS: list[list[str]] = [
     ["show", "exp1"],
     ["show", "exp1", "--json"],
     ["add", "--name", "n", "--cmd", "true"],
+    ["add", "--name", "n", "--cmd", "true", "--resume-cmd", "bash resume.sh"],
     ["add", "--dry-run", "--name", "n", "--cmd", "true", "--gpu-num", "2"],
     [
         "add", "--name", "exp1", "--cmd", "python main.py",

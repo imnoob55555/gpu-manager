@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 import pytest
@@ -18,9 +19,10 @@ from gpu_manager.task_queue import (
     CANCELLED,
     COMPLETED,
     FAILED,
+    INTERRUPTED,
     PENDING,
-    RUNNING,
     QueueManager,
+    RUNNING,
     TaskError,
     build_task,
     validate_cwd,
@@ -654,3 +656,81 @@ def test_cancel_clears_pause_intent(cfg):
     qm.cancel("t1")
     assert not task.pause_requested
     assert task.stop_requested and task.stop_reason == "cancel"
+
+
+def test_import_resume_command_preserves_paused_and_completed_tasks(cfg, workdir):
+    qm = make_qm(cfg)
+    train = spec(name="train", cwd=str(workdir))
+    done = spec(name="done", cwd=str(workdir))
+    write_tasks(cfg, [train, done])
+    qm.import_queue_file()
+    paused = qm.require("train")
+    finished = qm.require("done")
+    qm.requeue_after_pause(paused)
+    qm.mark_finished(finished, status=COMPLETED, exit_code=0)
+    assert paused.launch_command == train["command"]
+
+    write_tasks(cfg, [dict(train, resume_command="bash resume.sh"), dict(done, resume_command="bash resume.sh")])
+    qm.import_queue_file()
+
+    assert qm.require("train") is paused and paused.launch_command == "bash resume.sh"
+    assert qm.require("done") is finished and finished.status == COMPLETED
+
+
+# --------------------------------------------------------------------------- #
+# 挂起（interrupted）与暂停策略
+# --------------------------------------------------------------------------- #
+def test_resume_interrupted_requires_interrupted_status(cfg):
+    qm = make_qm(cfg)
+    qm.add(spec(name="a"))
+
+    with pytest.raises(TaskError, match="不是挂起状态"):
+        qm.resume_interrupted("a")
+
+
+def test_hold_is_idempotent_and_keeps_position(cfg):
+    qm = make_qm(cfg)
+    first = qm.add(spec(name="a"))
+    qm.add(spec(name="b"))
+    seq = first.seq
+
+    qm.hold("a")
+    qm.hold("a")
+
+    assert first.status == INTERRUPTED and first.seq == seq
+    assert [t.name for t in qm.pending_tasks()] == ["b"]
+
+    qm.resume_interrupted("a")
+    assert first.status == PENDING
+    assert first.seq == seq, "续跑不能插队"
+
+
+def test_hold_rejects_running_task(cfg):
+    qm = make_qm(cfg)
+    task = qm.add(spec(name="a"))
+    qm.mark_running(
+        task, gpu_ids=[0], pid=123, pgid=123, proc_start_time=time.time(), log_file="x.log"
+    )
+
+    with pytest.raises(TaskError, match="正在运行"):
+        qm.hold("a")
+
+
+def test_pause_policy_parsing(cfg):
+    qm = make_qm(cfg)
+
+    held = qm.add(spec(name="a", pause_policy="hold"))
+    auto = qm.add(spec(name="b", pause_policy="requeue"))
+    default = qm.add(spec(name="c"))
+
+    assert held.pause_policy == "hold" and auto.pause_policy == "requeue"
+    assert default.pause_policy == ""
+    assert default.resolved_pause_policy("requeue") == "requeue"
+    assert default.resolved_pause_policy("bogus") == "hold"
+    assert held.resolved_pause_policy("requeue") == "hold"
+
+
+def test_pause_policy_invalid_value_rejected(cfg):
+    qm = make_qm(cfg)
+    with pytest.raises(TaskError, match="pause_policy"):
+        qm.add(spec(name="a", pause_policy="whatever"))

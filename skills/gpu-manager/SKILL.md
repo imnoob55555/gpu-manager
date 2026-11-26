@@ -59,6 +59,10 @@ gpu-manager add --name exp1 --cmd "python main.py --epochs 100" \
 # 去掉 --dry-run 才真正入队；--replace 覆盖同名终态任务
 ```
 
+需要断点续训时，提交任务可附加 `--resume-cmd 'bash resume.sh'`，也可在
+`tasks.yaml` 中写 `resume_command: bash resume.sh`。它只在因暂停而停止后使用，
+恢复脚本负责选择检查点并处理没有检查点的情况。
+
 需要 ETA 或更复杂（推荐写文件，可复查、可版本化）——编辑 `~/gpu-manager/tasks.yaml`：
 
 ```yaml
@@ -87,6 +91,8 @@ tasks:
 gpu-manager cancel <任务>    # 运行中：优雅停止自己的进程组；未运行：直接置 cancelled
 gpu-manager requeue <任务>   # 终态任务重新排队
 gpu-manager remove <任务>    # 从队列移除终态任务（不影响日志文件）
+gpu-manager hold <任务>...   # 挂起：不自动启动，确认后续跑
+gpu-manager resume-task <任务> | --all   # 续跑挂起任务（默认 hold 策略下的恢复方式）
 ```
 
 ## 看门狗（任务卡住自动发现）
@@ -125,7 +131,10 @@ gpu-manager prune             # 立即清理
   运行时开关存 `state.json` 跨重启保持；状态细节看常驻面板或发「状态」
   **空闲 GPU 推送已关**（`notify.on_gpu_idle: false`）：状态变化看常驻面板，要看细节发「状态」
 - 交互查询（**只读为主**，白名单 fail-closed）：发「状态」「队列」「预计」「日志 <任务> [行数]」「帮助」；
-  **写操作只有「暂停」「恢复」「提醒」「静音」**：暂停 = 停止运行中任务并重新排队（不判失败，当前 epoch 进度会丢）；
+  **写操作只有「暂停」「恢复」「提醒」「静音」**（CLI 另有 `hold` / `resume-task`）：
+  暂停默认策略 **hold**：运行中任务停止后转 `interrupted`（挂起），**不自动重跑**（重跑语义由脚本决定，
+  盲目重跑会撞「输出目录已存在」「无可续 checkpoint」）；确认 checkpoint 后 `gpu-manager resume-task <名字>` 续跑；
+  也能给单个任务设 `pause_policy: requeue` 恢复旧的自动重排行为；
   「提醒/静音」开关「GPU 空闲/状态变化」推送（运行时开关存 state，跨重启保持；不影响面板与「状态」查询）；
   暂停期间空闲提醒静音、「队列仍在等待」提醒停发、看门狗不报停滞，状态跨重启保持；「队列」最多回 10 个未完成 + 5 个已结束（72h 内），
   超窗的已结束记录会被 daemon 删除（`queue.finished_retention_hours`）

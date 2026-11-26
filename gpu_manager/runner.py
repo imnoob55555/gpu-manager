@@ -237,7 +237,7 @@ class TaskRunner:
 
     def build_script(self, task: Task) -> list[str]:
         """生成 run.sh 的脚本行（不含退出码记录部分）。失败抛 RunnerError。"""
-        command = task.command.strip()
+        command = task.launch_command.strip()
         env_spec = (task.env or "").strip()
 
         if not env_spec:
@@ -363,7 +363,7 @@ class TaskRunner:
             f"[gpu-manager] cwd       : {task.cwd}\n"
             f"[gpu-manager] conda env : {task.env or '(未指定)'}\n"
             f"[gpu-manager] gpus      : {gpu_ids_text(gpu_ids)} (CUDA_VISIBLE_DEVICES={env['CUDA_VISIBLE_DEVICES']})\n"
-            f"[gpu-manager] command   : {task.command}\n"
+            f"[gpu-manager] command   : {task.launch_command}\n"
             f"[gpu-manager] run script: {script_path}\n"
             f"[gpu-manager] signature : {task.signature[:12]}\n"
             f"{'=' * 78}\n"

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from pathlib import Path
@@ -16,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from gpu_manager.runner import RunnerError, TaskRunner
-from gpu_manager.task_queue import Task
+from gpu_manager.task_queue import QueueManager, Task
 from gpu_manager.utils import (
     is_own_process,
     proc_uid,
@@ -233,6 +234,43 @@ def test_launch_task_level_env_vars_override(cfg, workdir):
         assert (Path(workdir) / "flag.txt").read_text().strip() == "yes"
     finally:
         handle.flush_close()
+
+
+def test_paused_task_runs_resume_command_after_state_reload(cfg, workdir):
+    logger = logging.getLogger("test.resume")
+    queue = QueueManager(cfg, logger)
+    runner = TaskRunner(cfg, logger)
+    task = queue.add({
+        "name": "train",
+        "cwd": str(workdir),
+        "command": "echo first >> steps.txt",
+        "resume_command": "echo resumed >> steps.txt",
+    })
+    steps = workdir / "steps.txt"
+
+    def run_once(task):
+        handle = runner.launch(task, [0])
+        try:
+            assert wait_exit(handle) == 0
+        finally:
+            handle.flush_close()
+
+    run_once(task)
+    assert steps.read_text().splitlines() == ["first"]
+    queue.requeue_after_pause(task)
+
+    state = {}
+    queue.dump(state)
+    restored = QueueManager(cfg, logger)
+    restored.load(state)
+    task = restored.require("train")
+    run_once(task)
+    assert steps.read_text().splitlines() == ["first", "resumed"]
+    assert "[gpu-manager] command   : echo resumed >> steps.txt" in Path(task.log_file).read_text()
+
+    restored.requeue("train")
+    run_once(task)
+    assert steps.read_text().splitlines() == ["first", "resumed", "first"]
 
 
 @pytest.mark.parametrize(

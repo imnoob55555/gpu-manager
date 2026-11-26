@@ -32,10 +32,19 @@ PENDING = "pending"
 COMPLETED = "completed"
 FAILED = "failed"
 CANCELLED = "cancelled"
+#: 挂起：暂停调度/显式 hold 之后**不自动重跑**，等 `resume-task` 明确续跑（默认策略）
+INTERRUPTED = "interrupted"
 
 ACTIVE_STATUSES = frozenset({PENDING, RUNNING})
 TERMINAL_STATUSES = frozenset({COMPLETED, FAILED, CANCELLED})
-ALL_STATUSES = ACTIVE_STATUSES | TERMINAL_STATUSES
+#: 既不会自动启动，也不该被「已结束」清理逻辑删掉
+HOLD_STATUSES = frozenset({INTERRUPTED})
+ALL_STATUSES = ACTIVE_STATUSES | TERMINAL_STATUSES | HOLD_STATUSES
+
+#: 中断（暂停）后的处理策略
+PAUSE_HOLD = "hold"
+PAUSE_REQUEUE = "requeue"
+PAUSE_POLICIES = frozenset({PAUSE_HOLD, PAUSE_REQUEUE})
 
 #: tasks.yaml 中 status 允许的取值（其余视为非法）
 FILE_DIRECTIVES = frozenset({PENDING, CANCELLED, "disabled"})
@@ -45,12 +54,11 @@ SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]")
 
 SIGNATURE_FIELDS = (
     "command", "cwd", "env", "env_vars", "gpu_num", "priority",
-    "min_free_memory_mb", "max_retries", "timeout_seconds",
+    "min_free_memory_mb", "max_retries", "timeout_seconds", "resume_command",
 )
 
-#: 只影响排队顺序/展示、不影响「算出什么结果」的字段。已结束任务如果只有这些变了，
-#: 不该被当成新提交重新训练（否则改一下 priority 就会重跑一个 100 epoch 的实验）。
-COSMETIC_SIGNATURE_FIELDS = ("priority",)
+#: 只影响排队或后续暂停恢复的字段。已结束任务不因这些设置变化而重跑。
+COSMETIC_SIGNATURE_FIELDS = ("priority", "resume_command")
 #: 「同一个实验」指纹（完整指纹去掉 COSMETIC_SIGNATURE_FIELDS）。
 IDENTITY_SIGNATURE_FIELDS = tuple(f for f in SIGNATURE_FIELDS if f not in COSMETIC_SIGNATURE_FIELDS)
 
@@ -76,6 +84,9 @@ class Task:
     retry_delay_seconds: int = 60
     timeout_seconds: int = 0
     notes: str = ""
+    resume_command: str = ""
+    #: 中断后的策略：""=跟随全局 scheduler.pause_policy；hold=挂起等确认；requeue=自动重排
+    pause_policy: str = ""
 
     # ---- 运行状态 ----
     status: str = PENDING
@@ -99,6 +110,10 @@ class Task:
     #: 因「暂停调度」而停掉的任务：进程退出后**重新排队**，不判失败、不消耗重试次数。
     #: 持久化在 state.json 里，daemon 重启后也能把这次暂停走完。
     pause_requested: bool = False
+    #: 已被暂停并重新排队。跨 daemon 重启和自动重试保留，显式 requeue 时清除。
+    resume_after_pause: bool = False
+    #: 被挂起（interrupted）的时间；`resume-task` 续跑时清空
+    interrupted_at: float | None = None
     retry_not_before: float = 0.0
     notify_wait_at: float = 0.0
     #: ETA 用的进度采样，按「阶段」分组: {阶段键: [样本, ...]}
@@ -138,6 +153,14 @@ class Task:
     def is_running(self) -> bool:
         return self.status == RUNNING
 
+    def resolved_pause_policy(self, global_policy: str) -> str:
+        """中断后的处理策略：任务级 > 全局配置 > 安全默认 hold。"""
+        policy = (self.pause_policy or "").strip().lower()
+        if policy in PAUSE_POLICIES:
+            return policy
+        fallback = (global_policy or "").strip().lower()
+        return fallback if fallback in PAUSE_POLICIES else PAUSE_HOLD
+
     @property
     def is_terminal(self) -> bool:
         return self.status in TERMINAL_STATUSES
@@ -145,6 +168,12 @@ class Task:
     @property
     def gpu_text(self) -> str:
         return gpu_ids_text(self.gpu_ids)
+
+    @property
+    def launch_command(self) -> str:
+        if self.resume_after_pause and self.resume_command:
+            return self.resume_command
+        return self.command
 
     def runtime_seconds(self, now: float | None = None) -> float | None:
         if self.started_at is None:
@@ -168,6 +197,9 @@ class Task:
 
     def _signature(self, fields: tuple[str, ...]) -> str:
         payload = {k: getattr(self, k) for k in fields}
+        if not self.resume_command:
+            # 旧任务的指纹保持不变，升级后不会被 YAML 导入视为新提交。
+            payload.pop("resume_command", None)
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -177,6 +209,8 @@ class Task:
             "name": self.name,
             "cwd": self.cwd,
             "command": self.command,
+            "resume_command": self.resume_command,
+            "pause_policy": self.pause_policy,
             "env": self.env,
             "env_vars": dict(self.env_vars),
             "gpu_num": self.gpu_num,
@@ -205,6 +239,8 @@ class Task:
             "stop_requested_at": self.stop_requested_at,
             "stop_reason": self.stop_reason,
             "pause_requested": self.pause_requested,
+            "resume_after_pause": self.resume_after_pause,
+            "interrupted_at": self.interrupted_at,
             "retry_not_before": self.retry_not_before,
             "notify_wait_at": self.notify_wait_at,
             "progress": dict(self.progress),
@@ -241,6 +277,16 @@ class Task:
 # --------------------------------------------------------------------------- #
 # 校验与构造
 # --------------------------------------------------------------------------- #
+def _parse_pause_policy(value: Any, where: str) -> str:
+    """解析 pause_policy：空=跟随全局，只允许 hold / requeue。"""
+    policy = _as_str(value, where).strip().lower()
+    if not policy:
+        return ""
+    if policy not in PAUSE_POLICIES:
+        raise TaskError(f"{where} 只能是 hold 或 requeue，实际是 {policy!r}")
+    return policy
+
+
 def _as_int(value: Any, where: str, default: int, *, minimum: int | None = None) -> int:
     if value is None or value == "":
         value = default
@@ -334,6 +380,8 @@ def build_task(spec: dict[str, Any], defaults: TaskDefaults, cfg: Config, source
         name=name,
         cwd=cwd,
         command=command,
+        resume_command=_as_str(spec.get("resume_command"), f"{name}.resume_command").strip(),
+        pause_policy=_parse_pause_policy(spec.get("pause_policy"), f"{name}.pause_policy"),
         env=env_name,
         env_vars=env_vars,
         gpu_num=gpu_num,
@@ -562,7 +610,7 @@ class QueueManager:
         与用户显式 `requeue` 的区别:
           · 保留 `seq`（不插队）与 `created_at`（等待时长仍按原提交时间算）
           · 保留 `retries`（暂停不是任务的错，不消耗重试次数）
-          · 清理进度样本/阶段：重跑从第 0 轮开始，旧样本外推会得出错误 ETA
+          · 清理进度样本/阶段：按重新启动后实际加载的轮次重新计算 ETA
         """
         self.finished.pop(task.name, None)
         task.status = PENDING
@@ -578,6 +626,7 @@ class QueueManager:
         task.stop_requested_at = 0.0
         task.stop_reason = ""
         task.pause_requested = False
+        task.resume_after_pause = True
         task.retry_not_before = 0.0
         task.notify_wait_at = 0.0
         task.log_file = ""
@@ -597,6 +646,64 @@ class QueueManager:
         del self.tasks[name]
         return task
 
+    def mark_interrupted(self, task: Task, *, note: str = "") -> None:
+        """把任务标为「挂起」：不自动启动、不被清理，等显式续跑。
+
+        刻意**保留** `started_at` / `progress` / `log_file` / `retries` / `seq`：
+        它们既是「上次跑到哪、能不能从 checkpoint 续」的判断依据，
+        也是 `resume-task` 之后继续排队的位置（不插队）。
+        """
+        if task.status == INTERRUPTED:
+            return
+        self.finished.pop(task.name, None)
+        task.status = INTERRUPTED
+        task.gpu_ids = []
+        task.pid = None
+        task.pgid = None
+        task.proc_start_time = None
+        task.pause_requested = False
+        task.resume_after_pause = False
+        task.stop_requested = False
+        task.stop_requested_at = 0.0
+        task.stop_reason = ""
+        task.retry_not_before = 0.0
+        task.notify_wait_at = 0.0
+        task.interrupted_at = time.time()
+        task.error = note or "已挂起：确认可续跑后用 `gpu-manager resume-task <名字>`"
+
+    def hold(self, name: str) -> Task:
+        """显式挂起一个任务（不自动启动）。"""
+        task = self.get(name)
+        if task is None:
+            raise TaskError(f"任务不存在: {name}")
+        if task.is_running:
+            raise TaskError(f"{name} 正在运行：先 pause（暂停调度）或 cancel")
+        self.mark_interrupted(
+            task, note="用户挂起：确认可续跑后用 `gpu-manager resume-task` 续跑"
+        )
+        return task
+
+    def resume_interrupted(self, name: str) -> Task:
+        """把挂起的任务放回 pending（保留 seq，不插队）。"""
+        task = self.get(name)
+        if task is None:
+            raise TaskError(f"任务不存在: {name}")
+        if task.status != INTERRUPTED:
+            raise TaskError(f"{name} 不是挂起状态（当前 {task.status}）")
+        task.status = PENDING
+        task.interrupted_at = None
+        task.error = ""
+        task.resume_after_pause = True
+        task.retry_not_before = 0.0
+        task.notify_wait_at = 0.0
+        self.finished.pop(task.name, None)
+        return task
+
+    def resume_interrupted_all(self) -> list[Task]:
+        """把所有挂起任务放回 pending（按提交顺序）。"""
+        names = [t.name for t in self.ordered_tasks() if t.status == INTERRUPTED]
+        return [self.resume_interrupted(name) for name in names]
+
     def requeue(self, name: str) -> Task:
         task = self.require(name)
         if task.is_running:
@@ -614,6 +721,7 @@ class QueueManager:
         task.finished_at = None
         task.stop_requested = False
         task.pause_requested = False
+        task.resume_after_pause = False
         task.retry_not_before = 0.0
         task.created_at = time.time()
         task.notify_wait_at = 0.0
@@ -795,14 +903,18 @@ class QueueManager:
                 result.skipped.append(candidate.name)
                 continue
 
-            # 内容变了 —— 但已结束任务只在「真影响结果」的字段变了才重跑
-            if existing.is_terminal and existing.identity_signature() == candidate.identity_signature():
+            # 更新续训设置或优先级时保留暂停状态，也不重跑已经结束的任务。
+            if (existing.is_terminal or (existing.is_pending and existing.resume_after_pause)) and (
+                existing.identity_signature() == candidate.identity_signature()
+            ):
                 existing.priority = candidate.priority
                 existing.notes = candidate.notes
+                existing.resume_command = candidate.resume_command
+                existing.pause_policy = candidate.pause_policy
                 existing.signature = candidate.signature
                 result.skipped.append(candidate.name)
                 self.logger.info(
-                    "tasks.yaml 中 %s 只改了优先级/备注（已结束 %s）——不重跑",
+                    "tasks.yaml 中 %s 已更新续训设置或队列信息（保留状态 %s）",
                     candidate.name, existing.status,
                 )
                 continue
