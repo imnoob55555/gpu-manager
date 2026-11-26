@@ -19,6 +19,7 @@
 | `cwd` | ✅ | 训练脚本的工作目录。**写绝对路径**（见下方坑） |
 | `command` | ✅ | 实际命令，通过 bash 执行 |
 | `resume_command` | | 暂停后重新调度时执行的命令；CLI 对应 `add --resume-cmd` |
+| `pause_policy` | | 中断后策略：`hold`（默认，挂起等确认）/ `requeue`（自动重排重跑）；覆盖 `scheduler.pause_policy` |
 | `env` | | conda 环境名，或环境目录绝对路径（如 `/opt/envs/myenv`） |
 | `gpu_num` | | 需要几张卡（默认取 `config.yaml` 的 `task_defaults.gpu_num`） |
 | `priority` | | 越大越先调度；同级按提交顺序 FIFO（默认 0） |
