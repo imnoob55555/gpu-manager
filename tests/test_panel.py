@@ -63,10 +63,13 @@ class RecordingTransport:
         send_ok: bool = True,
         update_ok: bool = True,
         update_detail: str = "ok",
+        delete_ok: bool = True,
     ) -> None:
         self.sent: list[tuple[str, str]] = []
         self.cards: list[tuple[str, str, dict]] = []
         self.updates: list[tuple[str, dict]] = []
+        self.deleted: list[str] = []
+        self.delete_ok = delete_ok
         self.send_ok = send_ok
         self.update_ok = update_ok
         self.update_detail = update_detail
@@ -85,21 +88,25 @@ class RecordingTransport:
         self.updates.append((message_id, card))
         return (True, "ok") if self.update_ok else (False, self.update_detail)
 
+    def delete_card(self, message_id: str):
+        self.deleted.append(message_id)
+        return (True, "ok") if self.delete_ok else (False, "delete failed")
+
 
 def make_refresher(
     transport,
     provider: Callable[[], BotContext] | None = None,
     **kw: Any,
-) -> tuple[PanelRefresher, list[tuple[str, float]]]:
+) -> tuple[PanelRefresher, list[tuple[str, float, dict]]]:
     """构造一个面板；返回 (refresher, 持久化记录)。"""
-    persisted: list[tuple[str, float]] = []
+    persisted: list[tuple[str, float, dict]] = []
     refresher = PanelRefresher(
         provider=provider or (lambda: make_ctx()),
         transport=transport,
         receive_id="ou_me",
         receive_id_type="open_id",
         logger=LOGGER,
-        persist=lambda mid, ts: persisted.append((mid, ts)),
+        persist=lambda mid, ts, meta: persisted.append((mid, ts, dict(meta))),
         **kw,
     )
     return refresher, persisted
@@ -253,7 +260,8 @@ def test_first_refresh_sends_and_persists():
     assert ok and detail == "已发送"
     assert len(transport.cards) == 1 and not transport.updates
     assert refresher.has_card
-    assert persisted == [("om_1", 1000.0)]
+    assert persisted[-1][0] == "om_1" and persisted[-1][1] == 1000.0
+    assert persisted[-1][2]["updates"] == 1, "成功更新次数要写回 state（可观测性）"
 
 
 def test_unchanged_within_heartbeat_is_skipped():
@@ -349,7 +357,7 @@ def test_missing_receive_id_fails_cleanly():
         receive_id="",
         receive_id_type="",
         logger=LOGGER,
-        persist=lambda mid, ts: None,
+        persist=lambda mid, ts, meta: None,
     )
     ok, detail = refresher.refresh_once(now=1000.0)
     assert not ok and "收件人" in detail
@@ -362,13 +370,13 @@ def test_send_failure_is_reported():
     ok, detail = refresher.refresh_once(now=1000.0)
     assert not ok and "发送失败" in detail
     assert not refresher.has_card
-    assert persisted == []
+    assert persisted[-1][2]["last_error"] == "send failed", "失败原因要写回 state 供排查"
 
 
 def test_persist_failure_does_not_break_refresh():
     transport = RecordingTransport()
 
-    def boom(_mid, _ts):
+    def boom(_mid, _ts, _meta):
         raise RuntimeError("disk full")
 
     refresher = PanelRefresher(
@@ -392,3 +400,26 @@ def test_thread_lifecycle_starts_and_stops():
     finally:
         refresher.stop()
     assert not refresher.running
+
+
+def test_recreate_recalls_old_card():
+    """换新卡时必须撤回旧卡，否则聊天里会同时躺着两张面板（旧那张永远不动）。"""
+    transport = RecordingTransport(update_ok=False, update_detail='HTTP 400: {"code":230031}')
+    refresher, _ = make_refresher(
+        transport, initial_message_id="om_old", initial_sent_at=time.time()
+    )
+
+    refresher.refresh_once(now=time.time() + 5)
+
+    assert transport.deleted == ["om_old"], "旧卡应被撤回"
+    assert len(transport.cards) == 1
+
+
+def test_failure_records_last_error_for_status():
+    transport = RecordingTransport(update_ok=False, update_detail="HTTP 400: 限频")
+    refresher, persisted = make_refresher(transport, initial_message_id="om_a", initial_sent_at=0.0)
+
+    ok, _ = refresher.refresh_once(now=1000.0)
+
+    assert not ok
+    assert persisted[-1][2]["last_error"].startswith("HTTP 400")

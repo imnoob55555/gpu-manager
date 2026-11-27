@@ -236,7 +236,7 @@ class PanelRefresher:
         receive_id: str,
         receive_id_type: str,
         logger: logging.Logger,
-        persist: Callable[[str, float], None] | None = None,
+        persist: Callable[[str, float, dict[str, Any]], None] | None = None,
         initial_message_id: str = "",
         initial_sent_at: float = 0.0,
         heartbeat_seconds: float = 120.0,
@@ -249,7 +249,11 @@ class PanelRefresher:
         self.receive_id_type = receive_id_type
         self.logger = logger
         # 由 daemon 注入（在 daemon 的锁内落到 state）；面板线程不直接改共享 dict
-        self.persist = persist if persist is not None else (lambda _mid, _ts: None)
+        self.persist = persist if persist is not None else (lambda _mid, _ts, _meta: None)
+        #: 可观测性：成功更新次数 / 最后一次成功更新 / 最近一次错误（写回 state 供 status 查看）
+        self._updates = 0
+        self._last_update_at = 0.0
+        self._last_error = ""
         self._message_id = initial_message_id
         self._sent_at = initial_sent_at
         self.heartbeat_seconds = max(30.0, float(heartbeat_seconds))
@@ -295,10 +299,27 @@ class PanelRefresher:
         """记住「哪张卡片」并交给 daemon 持久化（重启后继续更新同一条）。"""
         self._message_id = message_id
         self._sent_at = sent_at
+        # 落盘交给紧随其后的 _on_sent：一次刷新只写一遍，且计数是新的
+
+    def _persist_meta(self) -> None:
+        """把「卡片 id + 可观测性统计」写回 state（失败不影响刷新）。"""
+        meta = {
+            "updates": self._updates,
+            "last_update_at": self._last_update_at,
+            "last_error": self._last_error,
+        }
         try:
-            self.persist(message_id, sent_at)
+            self.persist(self._message_id, self._sent_at, meta)
         except Exception:  # 持久化失败不该影响面板刷新
             self.logger.warning("面板状态持久化失败（下次重启会重发一张新卡）", exc_info=True)
+
+    def _recall(self, message_id: str) -> None:
+        """撤回旧卡：换新卡后如果留着旧卡，聊天里会出现两张面板（旧的那张永远不动）。"""
+        ok, detail = self.transport.delete_card(message_id)
+        if ok:
+            self.logger.info("常驻面板已撤回旧卡 %s", message_id)
+        else:
+            self.logger.warning("常驻面板撤回旧卡失败（%s），聊天里可能残留一张不再更新的卡片", detail)
 
     def _run(self) -> None:
         # 稍等片刻，让 daemon 完成第一次 GPU 采集，避免首屏是「暂无数据」
@@ -347,6 +368,13 @@ class PanelRefresher:
                 self._on_failure(now, detail)
                 return False, f"更新失败: {detail}"
             self.logger.info("常驻面板需重发新卡（%s）", detail)
+            self._recall(message_id)
+            self._message_id = ""
+            message_id = ""
+        elif expired and message_id:
+            # 飞书只允许更新 14 天内的卡片；到期主动换新卡并撤回旧卡，避免两张面板并存
+            self.logger.info("常驻面板已接近 14 天有效期，换发新卡")
+            self._recall(message_id)
             self._message_id = ""
             message_id = ""
 
@@ -361,11 +389,17 @@ class PanelRefresher:
     def _on_sent(self, signature: str, now: float) -> None:
         self._last_signature = signature
         self._last_sent_at = now
+        self._updates += 1
+        self._last_update_at = now
+        self._last_error = ""
         self._failures = 0
         self._next_retry_at = 0.0
+        self._persist_meta()
 
     def _on_failure(self, now: float, detail: str) -> None:
         self._failures += 1
+        self._last_error = detail
+        self._persist_meta()
         # 指数退避（10s → 20s → 40s … 上限 5 分钟），避免持续性故障刷屏刷日志
         delay = min(MAX_BACKOFF_SECONDS, self.poll_seconds * (2**self._failures))
         self._next_retry_at = now + delay

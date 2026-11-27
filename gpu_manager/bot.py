@@ -562,6 +562,8 @@ class BotTransport(Protocol):
 
     def update_card(self, message_id: str, card: dict[str, Any]) -> tuple[bool, str]: ...
 
+    def delete_card(self, message_id: str) -> tuple[bool, str]: ...
+
 
 class FeishuTransport:
     """真实发送: 优先用「回复消息」接口（话题聚合），失败则退化为普通发消息。
@@ -682,6 +684,28 @@ class FeishuTransport:
             if message_id:
                 return True, message_id
             return False, f"发送成功但未返回 message_id: {data}"
+        return False, f"飞书返回 code={data.get('code')} msg={data.get('msg')}"
+
+    def delete_card(self, message_id: str) -> tuple[bool, str]:
+        """撤回自己发的卡片（换新卡时清掉旧卡，避免聊天里出现两张面板）。"""
+        from .notifier import _http_post_json
+
+        ok, token = self._tenant_token()
+        if not ok:
+            return False, token
+        ok, data = _http_post_json(
+            f"{self.BASE}/im/v1/messages/{message_id}",
+            {},
+            timeout=self.timeout,
+            headers={"Authorization": f"Bearer {token}"},
+            allowed_hosts=self.allowed_hosts,
+            allow_any_host=self.allow_any_host,
+            method="DELETE",
+        )
+        if not ok:
+            return False, str(data)
+        if data.get("code") in (0, None):
+            return True, "ok"
         return False, f"飞书返回 code={data.get('code')} msg={data.get('msg')}"
 
     def update_card(self, message_id: str, card: dict[str, Any]) -> tuple[bool, str]:

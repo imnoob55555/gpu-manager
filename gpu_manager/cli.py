@@ -737,6 +737,24 @@ class Cli:
                 else "已启用但未运行 —— 用 `gpu-manager doctor` 检查凭证 / SDK"
             )
             self.out(f"交互查询: {state_text}")
+        # 常驻面板：开了就一行（心跳/上次更新/错误），方便确认它到底在不在刷
+        panel = payload.get("panel_status")
+        if isinstance(panel, dict) and panel.get("enabled"):
+            if panel.get("running"):
+                last = float(panel.get("last_update_at") or 0)
+                when = fmt_ts(last) if last else "—"
+                tail = f"，最近错误: {panel['last_error']}" if panel.get("last_error") else ""
+                self.out(
+                    f"常驻面板: 运行中（{panel.get('refresh_seconds')}s 心跳 · "
+                    f"上次更新 {when} · 累计 {panel.get('updates', 0)} 次{tail}）"
+                )
+            else:
+                self.out(
+                    self.style(
+                        "常驻面板: 已启用但未运行 —— `gpu-manager logs -n 40 | grep 面板`",
+                        "yellow",
+                    )
+                )
         # 看门狗：只在真有任务被判定异常时提示一句（正常时保持输出干净）
         watchdog = payload.get("watchdog")
         if isinstance(watchdog, dict) and watchdog.get("enabled"):

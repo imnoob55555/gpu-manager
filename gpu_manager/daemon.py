@@ -1682,12 +1682,25 @@ class Daemon:
             "复用上次的卡片" if refresher.has_card else "首次会新发一张卡片",
         )
 
-    def _panel_persist(self, message_id: str, sent_at: float) -> None:
-        """只持久化「哪张卡片」。统一走 daemon 的锁，避开 state 落盘竞争。"""
+    def _panel_status(self) -> dict[str, Any]:
+        """面板运行情况（给 CLI status 看：在跑没有、上次成功更新是什么时候）。"""
+        panel_state = self.state.get("feishu_panel") or {}
+        return {
+            "enabled": self.cfg.feishu.panel.enabled,
+            "running": self.panel is not None,
+            "refresh_seconds": self.cfg.feishu.panel.refresh_seconds,
+            "message_id": str(panel_state.get("message_id") or ""),
+            "updates": int(panel_state.get("updates") or 0),
+            "last_update_at": float(panel_state.get("last_update_at") or 0.0),
+            "last_error": str(panel_state.get("last_error") or ""),
+        }
+
+    def _panel_persist(self, message_id: str, sent_at: float, meta: dict[str, Any]) -> None:
+        """持久化「哪张卡片 + 可观测性统计」。统一走 daemon 的锁，避开 state 落盘竞争。"""
         with self.lock:
-            self.state.setdefault("feishu_panel", {}).update(
-                {"message_id": message_id, "sent_at": sent_at}
-            )
+            panel_state = self.state.setdefault("feishu_panel", {})
+            panel_state.update({"message_id": message_id, "sent_at": sent_at})
+            panel_state.update(meta or {})
 
     def _stop_panel(self) -> None:
         panel = self.panel
@@ -2074,6 +2087,7 @@ class Daemon:
                 "rate_limit_per_minute": cfg.feishu.rate_limit_per_minute,
                 "eta_enabled": cfg.feishu.eta_enabled,
             },
+            "panel_status": self._panel_status(),
             "panel": {
                 "enabled": cfg.feishu.panel.enabled,
                 "running": self.panel is not None,

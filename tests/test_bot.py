@@ -62,6 +62,7 @@ class FakeTransport:
         self.sent: list[tuple[str, str, str | None]] = []
         self.cards: list[tuple[str, str, dict]] = []
         self.updates: list[tuple[str, dict]] = []
+        self.deleted: list[str] = []
         self.ok = ok
         self.card_ok = ok
         self.update_ok = ok
@@ -80,6 +81,10 @@ class FakeTransport:
     def update_card(self, message_id: str, card: dict):
         self.updates.append((message_id, card))
         return self.update_ok, "fake-update-ok" if self.update_ok else self.update_detail
+
+    def delete_card(self, message_id: str):
+        self.deleted.append(message_id)
+        return True, "ok"
 
 
 def make_context(**kw) -> BotContext:
