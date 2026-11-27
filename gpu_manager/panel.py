@@ -124,6 +124,7 @@ def build_card(
     *,
     now: float | None = None,
     heartbeat_seconds: float = 120.0,
+    notice: str = "",
 ) -> dict[str, Any]:
     """把一份状态快照渲染成飞书卡片 JSON（纯函数，便于单测）。"""
     now = time.time() if now is None else now
@@ -167,6 +168,10 @@ def build_card(
         elements.append(
             {"tag": "div", "text": {"tag": "lark_md", "content": _running_md(running_tasks)}}
         )
+
+    if notice:
+        elements.append({"tag": "hr"})
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": notice}})
 
     heartbeat = max(1, int(heartbeat_seconds))
     elements.append(
@@ -254,6 +259,8 @@ class PanelRefresher:
         self._updates = 0
         self._last_update_at = 0.0
         self._last_error = ""
+        #: 换新卡后的一小时内，卡面提示「旧卡请手动删除」（机器人撤不掉 24 小时前的消息）
+        self._notice_until = 0.0
         self._message_id = initial_message_id
         self._sent_at = initial_sent_at
         self.heartbeat_seconds = max(30.0, float(heartbeat_seconds))
@@ -338,17 +345,25 @@ class PanelRefresher:
         if not self.receive_id or not self.receive_id_type:
             return False, "panel 未配置收件人（feishu.panel.receive_id 或 allowed_users 为空）"
         ctx = self.provider()
-        card = build_card(ctx, now=now, heartbeat_seconds=self.heartbeat_seconds)
+        message_id = self._message_id
+        sent_at = self._sent_at
+        expired = bool(message_id and sent_at and now - sent_at > RECREATE_AFTER_SECONDS)
+        # 新卡第一次渲染就带提示（换卡后旧卡撤不掉，必须提醒用户手动删）
+        notice = ""
+        if now < self._notice_until or expired or not message_id:
+            notice = (
+                "🆕 **这是新面板**（飞书只允许更新 14 天内的卡片，所以每 13 天换一张）。\n"
+                "机器人撤不掉 24 小时前的旧消息 —— 请长按**旧的那张面板**删除，并置顶这张。"
+            )
+        card = build_card(
+            ctx, now=now, heartbeat_seconds=self.heartbeat_seconds, notice=notice
+        )
         payload = json.dumps(card, ensure_ascii=False)
         size = len(payload.encode("utf-8"))
         if size > MAX_CARD_BYTES:
             return False, f"卡片过大 {size}B > {MAX_CARD_BYTES}B"
 
-        message_id = self._message_id
-        sent_at = self._sent_at
         signature = card_signature(ctx)
-
-        expired = bool(message_id and sent_at and now - sent_at > RECREATE_AFTER_SECONDS)
         changed = signature != self._last_signature
         heartbeat_due = bool(message_id and now - self._last_sent_at >= self.heartbeat_seconds)
         if not (force or not message_id or changed or heartbeat_due or expired):
@@ -384,6 +399,8 @@ class PanelRefresher:
             return False, f"发送失败: {detail}"
         self._remember(detail, now)
         self._on_sent(signature, now)
+        # 新发的卡带一小时提示（旧卡无法由机器人撤回，只能提醒用户手动删）
+        self._notice_until = now + 3600.0
         return True, "已发送"
 
     def _on_sent(self, signature: str, now: float) -> None:

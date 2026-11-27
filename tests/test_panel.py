@@ -423,3 +423,23 @@ def test_failure_records_last_error_for_status():
 
     assert not ok
     assert persisted[-1][2]["last_error"].startswith("HTTP 400")
+
+
+def test_new_card_carries_delete_old_hint():
+    """新卡要提示「删掉旧卡并置顶这张」——机器人撤不掉 24 小时前的消息。"""
+    transport = RecordingTransport()
+    refresher, _ = make_refresher(transport)
+    refresher.refresh_once(now=1000.0)
+
+    body = json.dumps(transport.cards[0][2], ensure_ascii=False)
+    assert "这是新面板" in body and "删除" in body
+
+
+def test_hint_disappears_after_an_hour():
+    transport = RecordingTransport()
+    refresher, _ = make_refresher(transport)
+    refresher.refresh_once(now=1000.0)
+    refresher.refresh_once(now=1000.0 + 3700, force=True)
+
+    body = json.dumps(transport.updates[-1][1], ensure_ascii=False)
+    assert "这是新面板" not in body, "提示只保留一小时，别长期占版面"

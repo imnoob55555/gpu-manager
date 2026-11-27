@@ -746,7 +746,7 @@ class Cli:
                 tail = f"，最近错误: {panel['last_error']}" if panel.get("last_error") else ""
                 self.out(
                     f"常驻面板: 运行中（{panel.get('refresh_seconds')}s 心跳 · "
-                    f"上次更新 {when} · 累计 {panel.get('updates', 0)} 次{tail}）"
+                    f"上次更新 {when} · 本次启动后 {panel.get('updates', 0)} 次{tail}）"
                 )
             else:
                 self.out(
