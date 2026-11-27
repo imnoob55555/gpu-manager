@@ -677,9 +677,17 @@ class Daemon:
                 "⏸️ 已受理暂停请求：运行中任务会被优雅停止并**重新排队**（不判失败），"
                 f"pending 不再启动。下一轮 tick（≤{wait}s）生效。"
             )
+        counts = self.queue.counts()
+        interrupted = int(counts.get(INTERRUPTED, 0) or 0)
+        hint = (
+            f"\n⏸ 另有 {interrupted} 个挂起（interrupted）任务**不会**自动跑："
+            "`gpu-manager resume-task <名字>` 或 `resume-task --all` 续跑"
+            if interrupted
+            else ""
+        )
         return (
             "▶️ 已受理恢复请求：pending 任务会按优先级重新开始排队。"
-            f"下一轮 tick（≤{wait}s）生效。"
+            f"下一轮 tick（≤{wait}s）生效。{hint}"
         )
 
     def _reap_tasks(self, now: float) -> None:

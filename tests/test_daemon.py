@@ -499,6 +499,22 @@ def test_reload_restarts_bot(cfg, monkeypatch):
     assert calls == ["stop", "start"]
 
 
+def test_resume_reply_mentions_held_tasks(cfg, workdir):
+    """「恢复」只解除调度暂停；回执必须说明挂起任务不会自动跑（用户踩过的坑）。"""
+    d = Daemon(cfg)
+    held = d.queue.add(make_spec("t1", cwd=str(workdir)))
+    d.queue.mark_interrupted(held)
+
+    text = d._bot_control("resume", "ou_me")
+
+    assert "挂起" in text and "resume-task" in text
+
+
+def test_resume_reply_clean_without_held_tasks(cfg):
+    d = Daemon(cfg)
+    assert "挂起" not in d._bot_control("resume", "ou_me")
+
+
 def test_notify_toggle_via_control_request(cfg):
     """飞书「提醒/静音」→ 运行时开关（不写配置文件），并记审计事件。"""
     cfg.notify.on_gpu_idle = True
