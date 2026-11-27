@@ -1665,6 +1665,7 @@ class Daemon:
                 receive_id_type=receive_id_type,
                 logger=self.logger,
                 persist=self._panel_persist,
+                notify=lambda title, body: self._notify(title, body, level="info"),
                 initial_message_id=str(persisted.get("message_id") or ""),
                 initial_sent_at=float(persisted.get("sent_at") or 0.0),
                 heartbeat_seconds=float(fcfg.panel.refresh_seconds),

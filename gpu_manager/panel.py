@@ -242,6 +242,7 @@ class PanelRefresher:
         receive_id_type: str,
         logger: logging.Logger,
         persist: Callable[[str, float, dict[str, Any]], None] | None = None,
+        notify: Callable[[str, str], None] | None = None,
         initial_message_id: str = "",
         initial_sent_at: float = 0.0,
         heartbeat_seconds: float = 120.0,
@@ -255,6 +256,8 @@ class PanelRefresher:
         self.logger = logger
         # 由 daemon 注入（在 daemon 的锁内落到 state）；面板线程不直接改共享 dict
         self.persist = persist if persist is not None else (lambda _mid, _ts, _meta: None)
+        #: 换新卡时发一条独立通知（daemon 注入；飞书撤不掉 24h 前的旧卡，只能提醒用户手动删）
+        self.notify = notify if notify is not None else (lambda _title, _body: None)
         #: 可观测性：成功更新次数 / 最后一次成功更新 / 最近一次错误（写回 state 供 status 查看）
         self._updates = 0
         self._last_update_at = 0.0
@@ -401,6 +404,16 @@ class PanelRefresher:
         self._on_sent(signature, now)
         # 新发的卡带一小时提示（旧卡无法由机器人撤回，只能提醒用户手动删）
         self._notice_until = now + 3600.0
+        # 换新卡时另发一条通知：卡片本身可能被置顶/淹没，通知更容易被看到
+        try:
+            self.notify(
+                "🖥 常驻面板已换新卡",
+                "飞书只允许更新 14 天内的卡片，所以面板每 13 天换一张新的。\n"
+                "旧卡机器人撤不掉（只能撤回 24 小时内的消息）—— 请长按**旧的那张面板**删除，"
+                "并置顶这张新卡。",
+            )
+        except Exception:  # 通知失败不影响面板本身
+            self.logger.warning("换卡通知发送失败", exc_info=True)
         return True, "已发送"
 
     def _on_sent(self, signature: str, now: float) -> None:

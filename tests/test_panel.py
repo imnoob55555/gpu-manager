@@ -443,3 +443,16 @@ def test_hint_disappears_after_an_hour():
 
     body = json.dumps(transport.updates[-1][1], ensure_ascii=False)
     assert "这是新面板" not in body, "提示只保留一小时，别长期占版面"
+
+
+def test_rebuild_sends_one_notification():
+    """换新卡时发一条通知（卡片可能被置顶/淹没，通知更显眼）；普通更新不发。"""
+    transport = RecordingTransport()
+    notes: list[tuple[str, str]] = []
+    refresher, _ = make_refresher(transport, notify=lambda title, body: notes.append((title, body)))
+
+    refresher.refresh_once(now=1000.0)  # 首次发卡
+    assert len(notes) == 1 and "换新卡" in notes[0][0]
+
+    refresher.refresh_once(now=1300.0, force=True)  # 普通更新
+    assert len(notes) == 1, "普通刷新不应该再发通知"
