@@ -499,20 +499,59 @@ def test_reload_restarts_bot(cfg, monkeypatch):
     assert calls == ["stop", "start"]
 
 
-def test_resume_reply_mentions_held_tasks(cfg, workdir):
-    """「恢复」只解除调度暂停；回执必须说明挂起任务不会自动跑（用户踩过的坑）。"""
+def test_resume_reply_mentions_held_count(cfg, workdir):
+    """「恢复」会一并续跑挂起任务，回执要说清续跑了几个。"""
     d = Daemon(cfg)
     held = d.queue.add(make_spec("t1", cwd=str(workdir)))
     d.queue.mark_interrupted(held)
 
-    text = d._bot_control("resume", "ou_me")
-
-    assert "挂起" in text and "resume-task" in text
+    assert "续跑 1 个挂起任务" in d._bot_control("resume", "ou_me")
 
 
 def test_resume_reply_clean_without_held_tasks(cfg):
     d = Daemon(cfg)
-    assert "挂起" not in d._bot_control("resume", "ou_me")
+    assert "续跑" not in d._bot_control("resume", "ou_me")
+
+
+def test_resume_also_resumes_interrupted_tasks(cfg, workdir):
+    """一步到位：发「恢复」= 解除暂停 + 挂起任务回队列。"""
+    d = Daemon(cfg)
+    d._pause(time.time(), by="CLI")
+    held = d.queue.add(make_spec("t1", cwd=str(workdir)))
+    d.queue.mark_interrupted(held)
+
+    d.request_control("resume", by="飞书 ou_me")
+    d._apply_control_request(time.time())
+
+    assert d.paused is False
+    assert held.status == "pending", "恢复应把挂起任务放回队列"
+    events = StateStore.read_events(cfg.event_log, 20)
+    assert any(e.get("event") == "tasks_resumed_after_interrupt" for e in events)
+
+
+def test_resume_keep_held_leaves_interrupted_alone(cfg, workdir):
+    d = Daemon(cfg)
+    d._pause(time.time(), by="CLI")
+    held = d.queue.add(make_spec("t1", cwd=str(workdir)))
+    d.queue.mark_interrupted(held)
+
+    d.request_control("resume", by="CLI", keep_held=True)
+    d._apply_control_request(time.time())
+
+    assert d.paused is False and held.status == "interrupted"
+
+
+def test_resume_when_not_paused_still_resumes_interrupted(cfg, workdir):
+    """调度早就恢复着、但还有挂起任务时，「恢复」也要能把它们放回队列。"""
+    d = Daemon(cfg)
+    assert d.paused is False
+    held = d.queue.add(make_spec("t1", cwd=str(workdir)))
+    d.queue.mark_interrupted(held)
+
+    d.request_control("resume", by="飞书 ou_me")
+    d._apply_control_request(time.time())
+
+    assert held.status == "pending"
 
 
 def test_notify_toggle_via_control_request(cfg):

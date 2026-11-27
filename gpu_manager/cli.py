@@ -189,7 +189,15 @@ def build_parser() -> argparse.ArgumentParser:
         "pause",
         help="暂停调度：停止运行中任务并重新排队（不判失败），不再启动新任务",
     )
-    sub.add_parser("resume", help="恢复调度：pending 任务重新开始排队")
+    p = sub.add_parser(
+        "resume",
+        help="恢复调度：pending 任务重新排队，并默认把挂起（interrupted）任务一起续跑",
+    )
+    p.add_argument(
+        "--keep-held",
+        action="store_true",
+        help="只解除调度暂停，不动挂起任务（想先检查 checkpoint 时用）",
+    )
 
     # ---- status ----
     p = sub.add_parser("status", help="查看 GPU / 模式 / 队列状态")
@@ -553,10 +561,12 @@ class Cli:
     # ------------------------------------------------------------------ #
     # pause / resume
     # ------------------------------------------------------------------ #
-    def _cmd_control(self, action: str) -> int:
+    def _cmd_control(self, action: str, *, keep_held: bool = False) -> int:
         """暂停/恢复：调度状态归 daemon 所有，所以只在在线时执行。"""
         label = "暂停" if action == "pause" else "恢复"
-        response = self.daemon_request(action, {"by": "CLI"}, timeout=10.0)
+        response = self.daemon_request(
+            action, {"by": "CLI", "keep_held": keep_held}, timeout=10.0
+        )
         if response is None or not response.get("ok"):
             self.err(f"daemon 未在运行，无法{label}（调度状态由 daemon 管理，请先 start）")
             return 1
@@ -578,6 +588,13 @@ class Cli:
                 self.out(self.style("  恢复：gpu-manager resume", "dim"))
             else:
                 self.out(self.style("✔ 调度已恢复：pending 任务将按优先级重新排队", "green"))
+                if not keep_held:
+                    self.out(
+                        self.style(
+                            "  挂起（interrupted）任务也已放回队列；只想解除暂停用 resume --keep-held",
+                            "dim",
+                        )
+                    )
             return 0
         self.err(f"已受理{label}请求，但 15 秒内未确认生效；看 `gpu-manager logs -n 30`")
         return 1
@@ -586,7 +603,7 @@ class Cli:
         return self._cmd_control("pause")
 
     def cmd_resume(self, args: argparse.Namespace) -> int:
-        return self._cmd_control("resume")
+        return self._cmd_control("resume", keep_held=bool(getattr(args, "keep_held", False)))
 
     # ------------------------------------------------------------------ #
     # status

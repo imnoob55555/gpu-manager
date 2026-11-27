@@ -190,11 +190,13 @@ gpu:
 **看门狗不报停滞**（只有进程异常照常告警）、
 状态持久化在 `state.json`（daemon 重启后仍是暂停，不会一重启就开跑）。
 
-挂起任务不会自动恢复：`gpu-manager list --status interrupted` 查看，
-`gpu-manager resume-task <名字>` / `resume-task --all` 放回 pending（保留原提交顺序，不插队）；
+挂起任务也可以用 `gpu-manager resume-task <名字>` / `--all` 单独放回 pending
+（保留原提交顺序，不插队）；`gpu-manager list --status interrupted` 查看全部挂起；
 被暂停打断的任务也会记 `task_interrupted_by_pause` 事件，`队列` / `状态` 里都会提示。
 
-恢复（「恢复」/ `gpu-manager resume`）后 pending 任务按原有优先级重新排队；
+恢复（「恢复」/ `gpu-manager resume`）是**一步到位**的：解除暂停 **并把所有挂起任务放回队列**，
+pending 按原有优先级重新排队；只想解除暂停、先自己检查 checkpoint 就用
+`gpu-manager resume --keep-held`（挂起任务保持 `interrupted`）；
 暂停/恢复都会发通知（`notify.on_pause` 可关）。
 
 提交时可用 `gpu-manager add --name exp1 --cmd 'bash train.sh' --resume-cmd 'bash resume.sh'`，

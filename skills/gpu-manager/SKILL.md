@@ -121,7 +121,8 @@ gpu-manager cancel <任务>    # 运行中：优雅停止自己的进程组；�
 gpu-manager requeue <任务>   # 终态任务重新排队
 gpu-manager remove <任务>    # 从队列移除终态任务（不影响日志文件）
 gpu-manager hold <任务>...   # 挂起：不自动启动，确认后续跑
-gpu-manager resume-task <任务> | --all   # 续跑挂起任务（默认 hold 策略下的恢复方式）
+gpu-manager resume-task <任务> | --all   # 单独续跑挂起任务（顺序不插队）
+gpu-manager resume --keep-held        # 只解除暂停，不动挂起任务（先自查再续时用）
 ```
 
 ## 看门狗（任务卡住自动发现）
@@ -161,7 +162,8 @@ gpu-manager prune             # 立即清理
   **空闲 GPU 推送已关**（`notify.on_gpu_idle: false`）：状态变化看常驻面板，要看细节发「状态」
 - 交互查询（**只读为主**，白名单 fail-closed）：发「状态」「队列」「预计」「日志 <任务> [行数]」「帮助」；
   **写操作只有「暂停」「恢复」「提醒」「静音」**（CLI 另有 `hold` / `resume-task`）：
-  暂停默认策略 **hold**：运行中任务停止后转 `interrupted`（挂起），**不自动重跑**（重跑语义由脚本决定，
+  暂停默认策略 **hold**：运行中任务停止后转 `interrupted`（挂起），**不自动重跑**；
+  发「恢复」/ `resume` 会**解除暂停 + 把挂起任务一并续跑**（一步到位），只想解除暂停用 `resume --keep-held`（重跑语义由脚本决定，
   盲目重跑会撞「输出目录已存在」「无可续 checkpoint」）；确认 checkpoint 后 `gpu-manager resume-task <名字>` 续跑；
   也能给单个任务设 `pause_policy: requeue` 恢复旧的自动重排行为；
   「提醒/静音」开关「GPU 空闲/状态变化」推送（运行时开关存 state，跨重启保持；不影响面板与「状态」查询）；

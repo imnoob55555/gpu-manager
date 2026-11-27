@@ -178,6 +178,8 @@ class Daemon:
         # bot / IPC 线程只登记请求，真正的变更在 tick 内应用（避免跨线程改状态）
         self._control_request: str = ""
         self._control_by: str = ""
+        #: resume 时是否保留挂起任务（CLI `resume --keep-held`）
+        self._control_keep_held: bool = False
         self._paused_idle_logged: bool = False
         self.bot: FeishuBot | None = None
         self.panel: PanelRefresher | None = None
@@ -532,7 +534,7 @@ class Daemon:
     # ------------------------------------------------------------------ #
     # 暂停 / 恢复（写操作；仅白名单用户或 CLI 可触发）
     # ------------------------------------------------------------------ #
-    def request_control(self, action: str, *, by: str = "") -> None:
+    def request_control(self, action: str, *, by: str = "", keep_held: bool = False) -> None:
         """登记一个控制请求（暂停/恢复/提醒/静音；bot 线程与 IPC 线程的安全入口）。
 
         真正的状态变更在 tick 内应用 —— 与调度器串行，避免跨线程改队列；
@@ -541,18 +543,21 @@ class Daemon:
         with self.lock:
             self._control_request = action
             self._control_by = by
+            self._control_keep_held = keep_held
         self._wake.set()
         self.logger.info("收到控制请求: %s（来自 %s）", action, by or "未知")
 
     def _apply_control_request(self, now: float) -> None:
         with self.lock:
             action, by = self._control_request, self._control_by
+            keep_held = self._control_keep_held
             self._control_request = ""
             self._control_by = ""
+            self._control_keep_held = False
         if action == "pause":
             self._pause(now, by=by)
         elif action == "resume":
-            self._resume(now, by=by)
+            self._resume(now, by=by, resume_interrupted=not keep_held)
         elif action == "notify_on":
             self._set_idle_notify(True, by=by)
         elif action == "notify_off":
@@ -621,17 +626,34 @@ class Daemon:
                 ]
             self._notify("⏸️ 调度已暂停", "\n".join(lines), level="warning")
 
-    def _resume(self, now: float, *, by: str = "") -> None:
-        """恢复调度：pending 任务在本轮 tick 就会开始抢卡。"""
-        if not self.paused:
-            self.logger.info("当前不是暂停状态，忽略恢复请求")
+    def _resume(self, now: float, *, by: str = "", resume_interrupted: bool = True) -> None:
+        """恢复调度（一步到位）：解除暂停 + 把挂起任务放回队列。
+
+        用户发「恢复」的真实意图就是「继续干活」，所以默认把 ``interrupted``
+        任务也一并续跑；要只看不跑用 ``gpu-manager resume --keep-held``。
+        """
+        was_paused = self.paused
+        resumed: list[str] = []
+        if resume_interrupted:
+            resumed = [task.name for task in self.queue.resume_interrupted_all()]
+        if not was_paused and not resumed:
+            self.logger.info("当前不是暂停状态且没有挂起任务，忽略恢复请求")
             return
         self.paused = False
         self.paused_at = 0.0
         self.paused_by = ""
         # 暂停期间空闲提醒被静音了，签名可能已陈旧 → 清掉，恢复后能重新提醒
         self.state.setdefault("notify", {})["last_idle_signature"] = ""
-        self.logger.info("已恢复调度（来自 %s）：pending 任务将在本轮开始排队", by or "CLI")
+        self.logger.info(
+            "已恢复调度（来自 %s）：pending 任务将在本轮开始排队；续跑挂起任务 %d 个",
+            by or "CLI",
+            len(resumed),
+        )
+        if resumed:
+            self.store.append_event(
+                {"event": "tasks_resumed_after_interrupt", "tasks": resumed, "by": by or "CLI"},
+                self.cfg.event_log,
+            )
         self.store.append_event(
             {"event": "scheduler_resumed", "by": by}, self.cfg.event_log
         )
@@ -647,10 +669,10 @@ class Daemon:
                         f" interrupted={counts.get(INTERRUPTED, 0)}",
                         *(
                             [
-                                "",
-                                "挂起任务不会自动跑：`gpu-manager resume-task <名字>` 或 `--all` 续跑",
+                                f"**已续跑挂起任务**: {len(resumed)} 个",
+                                "  - " + ", ".join(resumed[:8]) + ("…" if len(resumed) > 8 else ""),
                             ]
-                            if counts.get(INTERRUPTED, 0)
+                            if resumed
                             else []
                         ),
                     ]
@@ -674,20 +696,15 @@ class Daemon:
             )
         if action == "pause":
             return (
-                "⏸️ 已受理暂停请求：运行中任务会被优雅停止并**重新排队**（不判失败），"
-                f"pending 不再启动。下一轮 tick（≤{wait}s）生效。"
+                "⏸️ 已受理暂停请求：运行中任务会停止并**挂起**（默认 hold，不自动重跑），"
+                f"pending 不再启动。下一轮 tick（≤{wait}s）生效；确认后可发「恢复」续跑。"
             )
-        counts = self.queue.counts()
-        interrupted = int(counts.get(INTERRUPTED, 0) or 0)
-        hint = (
-            f"\n⏸ 另有 {interrupted} 个挂起（interrupted）任务**不会**自动跑："
-            "`gpu-manager resume-task <名字>` 或 `resume-task --all` 续跑"
-            if interrupted
-            else ""
-        )
+        held = int(self.queue.counts().get(INTERRUPTED, 0) or 0)
+        extra = f"，并续跑 {held} 个挂起任务" if held else ""
         return (
-            "▶️ 已受理恢复请求：pending 任务会按优先级重新开始排队。"
-            f"下一轮 tick（≤{wait}s）生效。{hint}"
+            f"▶️ 已受理恢复请求：解除调度暂停{extra}；pending 任务会按优先级重新排队。"
+            f"下一轮 tick（≤{wait}s）生效。"
+            "（只想解除暂停、不动挂起任务：`gpu-manager resume --keep-held`）"
         )
 
     def _reap_tasks(self, now: float) -> None:
@@ -1966,7 +1983,11 @@ class Daemon:
                 self._persist(now)
                 return ok({"import": result.summary(), "config": "已重载"})
             if command == "pause" or command == "resume":
-                self.request_control(command, by=str(params.get("by") or "CLI"))
+                self.request_control(
+                    command,
+                    by=str(params.get("by") or "CLI"),
+                    keep_held=bool(params.get("keep_held")),
+                )
                 state = "暂停" if command == "pause" else "恢复"
                 return ok({
                     "message": f"已受理{state}请求，下一轮 tick 生效",
