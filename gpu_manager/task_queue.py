@@ -126,6 +126,8 @@ class Task:
     #: 整轮总轮数（epoch）。用于把「第几轮 + 轮内进度」型日志换成整轮进度；
     #: 0 = 未知（此时只报轮次，不编造结束时间）
     total_epochs: int = 0
+    #: 是否已尝试从日志自动识别总轮数（避免每次采样都重扫日志开头）
+    total_epochs_probed: bool = False
     #: 阶段标记文件（相对于 cwd 或绝对路径），例如 stage.status（内容 training/evaluating）
     stage_file: str = ""
     #: 当前阶段（由 stage_file 读取，用于展示并在阶段切换时令旧进度失效）
@@ -247,6 +249,7 @@ class Task:
             "progress_updated_at": self.progress_updated_at,
             "eta_logs": list(self.eta_logs),
             "total_epochs": self.total_epochs,
+            "total_epochs_probed": self.total_epochs_probed,
             "stage_file": self.stage_file,
             "stage": self.stage,
             "progress_source": self.progress_source,
@@ -399,6 +402,7 @@ def build_task(spec: dict[str, Any], defaults: TaskDefaults, cfg: Config, source
         notes=_as_str(spec.get("notes"), f"{name}.notes"),
         eta_logs=eta_logs,
         total_epochs=_as_int(spec.get("total_epochs"), f"{name}.total_epochs", 0, minimum=0),
+        total_epochs_probed=bool(spec.get("total_epochs_probed", False)),
         stage_file=_as_str(spec.get("stage_file"), f"{name}.stage_file").strip(),
         source=source,
     )

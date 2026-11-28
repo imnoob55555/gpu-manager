@@ -543,6 +543,34 @@ class TaskRunner:
             return []
         return data.splitlines()[-max(1, lines):]
 
+    @staticmethod
+    def head_path(path: str | os.PathLike[str], lines: int = 400) -> list[str]:
+        """有界读取日志**头部**若干行（用于从命令行/config 里识别总轮数）。
+
+        与 tail_path 同一信任级别（路径来自 task.log_file 或 tasks.yaml 的
+        ``eta_logs``），同样只接受普通文件、只读有限字节，不会把 GB 级日志读进内存。
+        """
+        target = abs_path(path)
+        try:
+            info = target.stat()
+        except OSError:
+            return []
+        if not stat_module.S_ISREG(info.st_mode):
+            return []
+        limit_lines = max(1, int(lines))
+        # 头部每行长度差异很大（DETR 的 args 行有上万字符），给足预算但有上限
+        max_bytes = max(64 * 1024, limit_lines * 4096)
+        try:
+            # pi-lens-ignore: python-path-traversal -- 路径来自任务自己的日志或 tasks.yaml 声明（与 command 同信任级别）
+            with open(target, encoding="utf-8", errors="replace") as fh:
+                data = fh.read(max_bytes)
+        except OSError:
+            return []
+        out: list[str] = []
+        for line in data.splitlines()[:limit_lines]:
+            out.append(line)
+        return out
+
     def owner_text(self, pid: int) -> str:
         uid = proc_uid(pid)
         if uid is None:

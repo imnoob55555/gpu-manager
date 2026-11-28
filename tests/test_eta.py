@@ -21,6 +21,7 @@ from gpu_manager.eta import (
     MAX_SCAN_LINES,
     EtaEstimate,
     ProgressSample,
+    detect_total_epochs,
     estimate,
     format_eta,
     format_progress,
@@ -28,6 +29,7 @@ from gpu_manager.eta import (
     median_history,
     parse_duration,
     parse_progress,
+    pick_phase,
     record_sample,
 )
 
@@ -401,3 +403,91 @@ def test_estimate_history_label_is_reported_verbatim():
         None, now=0.0, history_seconds=3600, history_runs=3, history_label="历史全部任务"
     )
     assert "历史全部任务" in result.basis
+
+
+# --------------------------------------------------------------------------- #
+# 总轮数自动识别（缺 total_epochs 时不能让 ETA 永远「无法估算」）
+# --------------------------------------------------------------------------- #
+def test_detect_total_epochs_from_detr_args_line():
+    """DETR 把 epochs 打进 Namespace 与 options 两种形状，都要认出来。"""
+    lines = [
+        "[11/28 12:17:00.966]: Command: main.py -c config/DINO/DINO_4scale.py --seed 42",
+        "[11/28 12:17:00.968]: args: Namespace(amp=False, batch_size=8, epochs=50, eval=False)",
+    ]
+    assert detect_total_epochs(lines) == 50
+
+
+def test_detect_total_epochs_other_shapes():
+    assert detect_total_epochs(["options={'lr': 0.0002, 'epochs': 12, 'lr_drop': 40}"]) == 12
+    assert detect_total_epochs(["epochs: 100"]) == 100
+    assert detect_total_epochs(["max_epochs = 7"]) == 7
+    assert detect_total_epochs(["python main.py --epochs 30 --lr 1e-4"]) == 30
+    assert detect_total_epochs(["bash run.sh --epochs=5"]) == 5
+
+
+def test_detect_total_epochs_rejects_junk():
+    assert detect_total_epochs([]) is None
+    assert detect_total_epochs(["nothing useful here"]) is None
+    assert detect_total_epochs(["epochs=0"]) is None, "0 轮不合理，不能当成有效配置"
+    assert detect_total_epochs(["Epoch: [41]  [180/190]  eta: 0:00:09"]) is None, (
+        "轮内进度行本身不含总轮数"
+    )
+
+
+def test_detect_total_epochs_only_scans_log_head():
+    """总轮数只可能在开头；后面的业务日志不该被误读，也不该白扫全文。"""
+    lines = ["header"] * 500 + ["epochs=999"]
+    assert detect_total_epochs(lines, max_lines=50) is None
+
+
+def test_detr_eta_works_once_total_epochs_is_detected():
+    """真实根因回归：只有 Epoch 行时，补上总轮数后必须能给出结束时间。"""
+    lines = [
+        "args: Namespace(epochs=50)",
+        "Epoch: [10]  [ 50/190]  eta: 0:02:11  lr: 0.000020",
+    ]
+    total_epochs = detect_total_epochs(lines)
+    assert total_epochs == 50
+
+    first = parse_progress(lines, now=1000.0, total_epochs=total_epochs)
+    assert first is not None
+    phases = record_sample({}, first)
+    second = parse_progress(["Epoch: [10]  [150/190]  eta: 0:00:10"], now=1300.0,
+                            total_epochs=total_epochs)
+    assert second is not None
+    phases = record_sample(phases, second)
+
+    result = estimate(phases, now=1300.0)
+    assert result.known, "有总轮数 + 两次采样就应该能算出结束时间"
+    assert result.confidence == "high"
+    assert result.finish_at is not None and result.finish_at > 1300.0
+
+
+def test_pick_phase_prefers_whole_run_over_newer_eval_bar():
+    """评估阶段的小进度条更新更晚，但整任务进度必须用训练阶段。"""
+    train = parse_progress(["Epoch: [41]  [100/190]"], now=1000.0, total_epochs=50)
+    assert train is not None
+    phases = record_sample({}, train)
+    train2 = parse_progress(["Epoch: [41]  [150/190]"], now=1100.0, total_epochs=50)
+    assert train2 is not None
+    phases = record_sample(phases, train2)
+    eval_sample = parse_progress(["Test:  [110/221]  eta: 0:00:11"], now=1200.0)
+    assert eval_sample is not None
+    phases = record_sample(phases, eval_sample)
+
+    key, samples = pick_phase(phases)
+    assert key.startswith("epoch|9500"), key
+    assert samples[-1].done == 41 * 190 + 150
+
+    result = estimate(phases, now=1200.0)
+    assert result.known
+    assert "epoch" in result.progress_text.lower() or "进度" in result.progress_text
+
+
+def test_estimate_explains_missing_total_epochs():
+    """缺总轮数时必须说清缺什么，而不是笼统的「样本不足」。"""
+    sample = parse_progress(["Epoch: [41]  [180/190]"], now=1000.0)
+    assert sample is not None
+    result = estimate(record_sample({}, sample), now=1010.0)
+    assert not result.known
+    assert "总轮数" in result.basis

@@ -518,3 +518,15 @@ def pytest_logger():
     logger.addHandler(logging.NullHandler())
     logger.setLevel(logging.CRITICAL)
     return logger
+
+
+def test_head_path_reads_head_and_rejects_bad_targets(tmp_path):
+    """head_path 用于从日志开头识别总轮数：只读头部、拒绝目录。"""
+    from gpu_manager.runner import TaskRunner
+
+    log = tmp_path / "run.log"
+    log.write_text("\n".join(["header"] + [f"line{i}" for i in range(50)]), encoding="utf-8")
+    head = TaskRunner.head_path(log, 3)
+    assert head == ["header", "line0", "line1"]
+    assert TaskRunner.head_path(tmp_path, 3) == []
+    assert TaskRunner.head_path(tmp_path / "missing.log", 3) == []

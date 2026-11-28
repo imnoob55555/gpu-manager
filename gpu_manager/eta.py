@@ -53,6 +53,23 @@ DEFAULT_PATTERNS: tuple[str, ...] = (
 #: 样本最多保留几个（用来算速率；太多没必要）
 MAX_SAMPLES = 5
 
+#: 自动识别「总轮数」时最多扫日志开头多少行 / 多少字符。
+#: 训练脚本一般把命令行与 config 打在开头（DETR 会打印 ``epochs=50``），
+#: 只扫开头既能命中，又不会把几 GB 的日志读进内存。
+MAX_EPOCH_PROBE_LINES = 400
+MAX_EPOCH_PROBE_CHARS = 2_000_000
+
+#: 总轮数的识别模式（按可靠度排序，取第一个命中的合理值）。
+#: 覆盖 DETR 的 ``args: Namespace(... epochs=50 ...)``、``options={'epochs': 50}``、
+#: YAML/JSON 风格 ``epochs: 50``、以及命令行 ``--epochs 50``。
+TOTAL_EPOCH_PATTERNS: tuple[str, ...] = (
+    r"(?i)\bepochs\s{0,2}=\s{0,2}(?P<n>\d{1,6})\b",
+    r"(?i)['\"]epochs['\"]\s{0,2}:\s{0,2}(?P<n>\d{1,6})\b",
+    r"(?i)\bepochs\s{0,2}:\s{0,2}(?P<n>\d{1,6})\b",
+    r"(?i)\b(?:max|total)[_\s]?epochs?\b\s{0,2}[:=]\s{0,2}(?P<n>\d{1,6})",
+    r"(?i)--epochs\s{0,2}[= ]\s{0,2}(?P<n>\d{1,6})\b",
+)
+
 #: 每次采样最多回扫多少行、每行最多看多少字符（限制单次匹配的工作量）
 MAX_SCAN_LINES = 500
 MAX_LINE_CHARS = 2000
@@ -274,6 +291,39 @@ def parse_progress(
     return None
 
 
+def detect_total_epochs(
+    text: str | list[str],
+    *,
+    max_lines: int = MAX_EPOCH_PROBE_LINES,
+) -> int | None:
+    """从日志开头识别「总轮数」—— 任务没声明 ``total_epochs`` 时的自动兜底。
+
+    DETR 系日志只有 ``Epoch: [41] [180/190]``（第几轮 + 轮内进度），
+    没有总轮数就算不出整任务进度，ETA 只能一直说「无法估算」。
+    总轮数通常就写在开头的命令行/config 里，直接捡回来即可。
+    """
+    lines = text.splitlines() if isinstance(text, str) else list(text)
+    budget = MAX_EPOCH_PROBE_CHARS
+    compiled = [(raw, re.compile(raw)) for raw in TOTAL_EPOCH_PATTERNS]
+    for line in lines[:max_lines]:
+        if not line:
+            continue
+        if budget <= 0:
+            break
+        budget -= len(line)
+        for _raw, regex in compiled:
+            match = regex.search(line)
+            if match is None:
+                continue
+            try:
+                value = int(match.group("n"))
+            except (TypeError, ValueError):  # pragma: no cover - 正则已限定数字
+                continue
+            if 1 <= value <= 100_000:
+                return value
+    return None
+
+
 # --------------------------------------------------------------------------- #
 # 分阶段保存样本
 # --------------------------------------------------------------------------- #
@@ -323,6 +373,33 @@ def latest_samples(
     return best_key, best
 
 
+def pick_phase(
+    phases: dict[str, list[dict[str, Any]]] | None,
+) -> tuple[str, list[ProgressSample]]:
+    """挑选代表**整个任务**进度的阶段。
+
+    训练日志里常混入 eval/test 的小进度条（如 ``Test: [110/221]``）。若按「最近更新」
+    选阶段，评估阶段会顶掉训练阶段，外推出「还剩 10 秒」这种错误结论。
+    因此优先选 ``total`` 最大的阶段（整轮进度 = 轮数 × 每轮步数，远大于评估批次数），
+    同分或都没有 total 时再取最近更新的。
+    """
+    best_key = ""
+    best_samples: list[ProgressSample] = []
+    best_total = -1
+    best_newest = -1.0
+    for key, items in (phases or {}).items():
+        if not isinstance(items, list) or not items:
+            continue
+        samples = [ProgressSample.from_dict(item) for item in items if isinstance(item, dict)]
+        if not samples:
+            continue
+        total = max((s.total or 0) for s in samples)
+        newest = max(s.observed_at for s in samples)
+        if total > best_total or (total == best_total and newest > best_newest):
+            best_key, best_samples, best_total, best_newest = key, samples, total, newest
+    return best_key, best_samples
+
+
 # --------------------------------------------------------------------------- #
 # 估算
 # --------------------------------------------------------------------------- #
@@ -342,7 +419,7 @@ def estimate(
     「历史全部任务」），保证回复里说明的估算依据真实可核查。
     """
     now = now if now is not None else time.time()
-    _key, samples = latest_samples(phases)
+    _key, samples = pick_phase(phases)
 
     if samples:
         newest = max(samples, key=lambda s: s.observed_at)
@@ -423,13 +500,24 @@ def estimate(
             progress_text=samples[-1].progress_text() if samples else "",
         )
 
-    # --- 3) 什么依据都没有 ---
+    # --- 3) 什么依据都没有：说清「缺什么」，而不是笼统的「样本不足」---
     if samples:
+        newest = max(samples, key=lambda s: s.observed_at)
+        if newest.total is None:
+            if newest.label.strip().lower() == "epoch":
+                basis = (
+                    "日志只有「第几轮 + 轮内进度」，缺总轮数；"
+                    "给任务加 total_epochs（或让日志里出现 epochs=N）即可估算"
+                )
+            else:
+                basis = "日志只有进度数值、没有总量，无法外推"
+        else:
+            basis = "有进度输出但样本不足（需要至少两次采样，或 tqdm 的剩余时间）"
         return EtaEstimate(
             confidence="none",
-            basis="有进度输出但样本不足（需要至少两次采样，或 tqdm 的剩余时间）",
-            progress_text=samples[-1].progress_text(),
-            stale_seconds=max(0.0, now - samples[-1].observed_at),
+            basis=basis,
+            progress_text=newest.progress_text(),
+            stale_seconds=max(0.0, now - newest.observed_at),
         )
     return EtaEstimate(confidence="none", basis="无进度输出，无法估算结束时间")
 
@@ -495,7 +583,7 @@ def format_eta(estimate_result: EtaEstimate, *, now: float | None = None) -> str
 
 
 def format_progress(phases: dict[str, list[dict[str, Any]]] | None) -> str:
-    _key, samples = latest_samples(phases)
+    _key, samples = pick_phase(phases)
     if not samples:
         return "-"
     return samples[-1].progress_text()
@@ -504,10 +592,13 @@ def format_progress(phases: dict[str, list[dict[str, Any]]] | None) -> str:
 __all__ = [
     "DEFAULT_PATTERNS",
     "MAX_LINE_CHARS",
+    "MAX_EPOCH_PROBE_LINES",
     "MAX_SAMPLES",
     "MAX_SCAN_LINES",
+    "TOTAL_EPOCH_PATTERNS",
     "EtaEstimate",
     "ProgressSample",
+    "detect_total_epochs",
     "estimate",
     "format_eta",
     "format_progress",
@@ -515,5 +606,6 @@ __all__ = [
     "median_history",
     "parse_duration",
     "parse_progress",
+    "pick_phase",
     "record_sample",
 ]

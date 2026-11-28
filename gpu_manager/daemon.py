@@ -1342,6 +1342,16 @@ class Daemon:
         patterns = tuple(fcfg.eta_patterns) or None
         for task in self.queue.running_tasks():
             self._refresh_stage(task)
+            # 没声明 total_epochs 时，从日志开头的命令行/config 里捡回来：
+            # 「Epoch: [41] [180/190]」没有总轮数就换算不出整任务进度，ETA 会一直无法估算。
+            if not task.total_epochs and not task.total_epochs_probed:
+                task.total_epochs_probed = True
+                detected = self._detect_total_epochs(task)
+                if detected:
+                    task.total_epochs = detected
+                    self.logger.info(
+                        "%s: 从日志识别到总轮数 %d（ETA 按整轮进度换算）", task.name, detected
+                    )
             source, lines, signature = self._read_progress_source(task)
             if not lines or not source:
                 continue
@@ -1363,6 +1373,20 @@ class Daemon:
                 continue
             task.progress = eta.record_sample(task.progress, sample)
             task.progress_updated_at = now
+
+    def _detect_total_epochs(self, task: Task) -> int:
+        """从任务日志开头识别总轮数；识别不到返回 0。"""
+        raw = (task.eta_logs[0] if task.eta_logs else "") or task.log_file
+        if not raw:
+            return 0
+        path = Path(raw) if os.path.isabs(raw) else Path(task.cwd) / raw
+        try:
+            lines = self.runner.head_path(path, eta.MAX_EPOCH_PROBE_LINES)
+        except OSError:
+            return 0
+        if not lines:
+            return 0
+        return eta.detect_total_epochs(lines) or 0
 
     def _refresh_stage(self, task: Task) -> None:
         """读取用户声明的阶段标记（如 stage.status）；阶段变化时丢弃旧进度。
